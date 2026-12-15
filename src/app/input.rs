@@ -1,0 +1,736 @@
+use super::*;
+
+fn directories(path: &Path) -> Result<Vec<PathBuf>> {
+    let mut entries = vec![];
+    for item in fs::read_dir(path).with_context(|| format!("Cannot open {}", show(path)))? {
+        let entry = item?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()) {
+            entries.push(entry.path());
+        }
+    }
+    entries.sort();
+    Ok(entries)
+}
+fn complete(value: String) -> Result<Outcome> {
+    let p = Path::new(&value);
+    let (parent, start) = if value.is_empty() || value.ends_with('/') {
+        (p, "")
+    } else {
+        (
+            p.parent().unwrap_or(p),
+            p.file_name().and_then(|v| v.to_str()).unwrap_or_default(),
+        )
+    };
+    let dir = config::absolute(if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    })?;
+    let choices: Vec<_> = directories(&dir)?
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with(start))
+        })
+        .collect();
+    let mut common = choices
+        .first()
+        .context("No matching subdirectory")?
+        .to_str()
+        .unwrap()
+        .to_string();
+    for path in &choices[1..] {
+        while !path.to_str().unwrap().starts_with(&common) {
+            common.pop();
+        }
+    }
+    if choices.len() == 1 {
+        common.push('/');
+    }
+    Ok(Outcome::Completed(common, choices))
+}
+fn offset(pos: usize, key: Key, limit: usize, step: usize) -> usize {
+    match key {
+        Key::Up | Key::Char('k') => pos.saturating_sub(1),
+        Key::Down | Key::Char('j') => pos + 1,
+        Key::Home => 0,
+        Key::End => limit,
+        Key::PageUp => pos.saturating_sub(step),
+        Key::PageDown => pos.saturating_add(step),
+        _ => pos,
+    }
+    .min(limit.saturating_sub(1))
+}
+impl App {
+    fn browse(&mut self, field: Field, path: PathBuf) {
+        self.start("Reading directory", false, move |_, _| {
+            let path = path
+                .canonicalize()
+                .with_context(|| format!("Cannot open {}", show(&path)))?;
+            let dirs = directories(&path)?;
+            Ok(Outcome::Browse(Browser { field, path, dirs }))
+        });
+    }
+    fn edit(&mut self, field: Field, value: String) {
+        self.editor = Some(Editor {
+            field,
+            cursor: value.len(),
+            original: value.clone(),
+            value,
+        });
+    }
+    fn field_changed(&mut self) {
+        let Some(e) = &self.editor else {
+            return;
+        };
+        match e.field {
+            Field::Filter => {
+                self.table.query.filter = e.value.clone();
+                self.reindex();
+            }
+            Field::Criterion(_) => self.refresh_suggestion(),
+            _ => (),
+        }
+    }
+    pub fn paste(&mut self, text: &str) {
+        if self.job.is_none()
+            && let Some(e) = &mut self.editor
+        {
+            if text.chars().any(char::is_control) {
+                self.note = "Control characters not accepted in input".into();
+                return;
+            }
+            e.value.insert_str(e.cursor, text);
+            e.cursor += text.len();
+            self.field_changed();
+        }
+    }
+    fn editor_key(&mut self, key: Key) -> Result<()> {
+        let e = self.editor.as_mut().unwrap();
+        let field = e.field;
+        let before = e.value[..e.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
+        let after = e.cursor + e.value[e.cursor..].chars().next().map_or(0, char::len_utf8);
+        match key {
+            Key::Tab if field.path() => {
+                let value = e.value.clone();
+                self.start("Completing path", false, move |_, _| complete(value));
+            }
+            Key::Esc => {
+                if field == Field::Filter {
+                    self.table.query.filter = e.original.clone();
+                    self.reindex();
+                }
+                self.editor = None;
+                self.refresh_suggestion();
+            }
+            Key::Enter => {
+                let value = e.value.clone();
+                self.submit(field, &value)?;
+                self.editor = None;
+                self.refresh_suggestion();
+            }
+            Key::Left => e.cursor = before,
+            Key::Right => e.cursor = after,
+            Key::Home => e.cursor = 0,
+            Key::End => e.cursor = e.value.len(),
+            Key::Char(c) if !c.is_control() => {
+                e.value.insert(e.cursor, c);
+                e.cursor += c.len_utf8();
+                self.field_changed();
+            }
+            Key::Backspace => {
+                e.value.drain(before..e.cursor);
+                e.cursor = before;
+                self.field_changed();
+            }
+            Key::Delete => {
+                e.value.drain(e.cursor..after);
+                self.field_changed();
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    fn submit(&mut self, field: Field, value: &str) -> Result<()> {
+        match field {
+            Field::Root(r, i) => {
+                let path = config::absolute(Path::new(value))?;
+                let roots = self.role_mut(r);
+                if let Some(i) = i {
+                    roots[i] = path;
+                } else {
+                    roots.push(path);
+                }
+            }
+            Field::Destination => self.transfer.dest = Some(config::absolute(Path::new(value))?),
+            Field::Preferred => {
+                self.config.current.preferred = if value.is_empty() {
+                    None
+                } else {
+                    Some(config::absolute(Path::new(value))?)
+                }
+            }
+            Field::Criterion(i) => {
+                let c = &mut self.config.current.custom;
+                c.values[i] = value.into();
+                c.enabled[i] = !value.is_empty();
+            }
+            Field::Save => {
+                config::valid_name(value)?;
+                if self.config.settings.profiles.contains_key(value) {
+                    self.ask(Confirm::Overwrite(value.into()));
+                } else {
+                    self.save_profile(value.into())?;
+                }
+            }
+            Field::Rename => {
+                config::valid_name(value)?;
+                let old = self.selected_profile()?;
+                ensure!(
+                    !self.config.settings.profiles.contains_key(value),
+                    "Name already taken"
+                );
+                let profiles = &mut self.config.settings.profiles;
+                let p = profiles.remove(&old).unwrap();
+                profiles.insert(value.into(), p);
+                self.workspace();
+                self.save_config("Profile renamed")?;
+            }
+            Field::Filter => (),
+            Field::Option(i) => {
+                let p = &mut self.config.current;
+                if (5..=7).contains(&i) {
+                    let list = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect();
+                    match i {
+                        5 => p.extensions = list,
+                        6 => p.exclude_extensions = list,
+                        _ => p.exclude_patterns = list,
+                    }
+                } else {
+                    let n = value
+                        .trim()
+                        .parse::<i64>()
+                        .context("Expected an integer number of bytes")?;
+                    ensure!(n >= 0, "Negative size");
+                    let n = n as u64;
+                    match i {
+                        2 => {
+                            ensure!(n > 0 && n <= p.max, "Expected 1..=maximum");
+                            p.min = n;
+                        }
+                        3 => {
+                            ensure!(n >= p.min, "Smaller than minimum");
+                            p.max = n;
+                        }
+                        11 => p.cache_min = n,
+                        12 => p.prehash_min = n,
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn set_option(&mut self, i: usize) -> Result<()> {
+        let p = &mut self.config.current;
+        let value = match i {
+            0 => {
+                p.recursive = !p.recursive;
+                return Ok(());
+            }
+            1 => {
+                p.one_fs = !p.one_fs;
+                return Ok(());
+            }
+            2 => p.min.to_string(),
+            3 => p.max.to_string(),
+            4 => {
+                p.algorithm = match p.algorithm {
+                    Algorithm::Blake3 => Algorithm::Xxh3,
+                    Algorithm::Xxh3 => Algorithm::Crc32,
+                    Algorithm::Crc32 => Algorithm::Blake3,
+                };
+                return Ok(());
+            }
+            5 => p.extensions.join(","),
+            6 => p.exclude_extensions.join(","),
+            7 => p.exclude_patterns.join(","),
+            8 => {
+                p.aliases = !p.aliases;
+                self.table.query.aliases = p.aliases;
+                self.reindex();
+                return Ok(());
+            }
+            9 => {
+                p.cache = !p.cache;
+                return Ok(());
+            }
+            10 => {
+                p.prehash = !p.prehash;
+                return Ok(());
+            }
+            11 => p.cache_min.to_string(),
+            12 => p.prehash_min.to_string(),
+            13 => p
+                .preferred
+                .as_deref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            14 => {
+                ensure!(
+                    !self.config.forced_strict,
+                    "--strict overrides this setting"
+                );
+                self.config.settings.strict = !self.config.settings.strict;
+                return Ok(());
+            }
+            15 => {
+                let v = &mut self.config.settings.protocol;
+                let list = config::PROTOCOLS;
+                *v = list[(list.iter().position(|k| k == v).unwrap() + 1) % list.len()].into();
+                return Ok(());
+            }
+            _ => return self.command("scan"),
+        };
+        self.edit(
+            if i == 13 {
+                Field::Preferred
+            } else {
+                Field::Option(i)
+            },
+            value,
+        );
+        Ok(())
+    }
+    fn settings_key(&mut self, k: Key) -> Result<()> {
+        let pos = self.pos();
+        let root = self.root();
+        let opt = pos.saturating_sub(3 + self.roots().count());
+        let chosen = if pos < 3 {
+            Some(Field::Root(pos, None))
+        } else if let Some((r, i, _)) = root {
+            Some(Field::Root(r, Some(i)))
+        } else if opt == 13 {
+            Some(Field::Preferred)
+        } else {
+            None
+        };
+        match k {
+            Key::Char('b') => {
+                let field = chosen.context("Highlight a directory row")?;
+                self.browse(
+                    field,
+                    root.map(|v| v.2).unwrap_or_else(|| PathBuf::from(".")),
+                );
+            }
+            Key::Char('d') | Key::Delete => {
+                let (r, i, _) = root.context("Choose a directory to remove")?;
+                self.role_mut(r).remove(i);
+            }
+            Key::Char('r') => {
+                let (r, i, _) = root.context("Choose a directory to change its role")?;
+                let path = self.role_mut(r).remove(i);
+                let new = (r + 1) % 3;
+                self.role_mut(new).push(path);
+                let at = self.roots().take_while(|(role, _, _)| *role <= new).count() + 2;
+                self.panels.last_mut().unwrap().pos = at;
+            }
+            Key::Char('s') => self.command("scan")?,
+            Key::Enter | Key::Char(' ') => {
+                if let Some(field @ Field::Root(..)) = chosen {
+                    self.edit(
+                        field,
+                        root.map_or_else(String::new, |v| v.2.to_string_lossy().into_owned()),
+                    );
+                } else {
+                    self.set_option(opt)?;
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    fn panel_key(&mut self, k: Key) -> Result<()> {
+        let page = self.page().unwrap();
+        let pos = self.pos();
+        let enter = k == Key::Enter;
+        if page == Page::Confirm {
+            // A repeated Y from the review screen cannot approve losing the last copy.
+            if k == Key::Char(self.confirmation_key()) {
+                return self.confirm();
+            }
+            self.back();
+            return Ok(());
+        }
+        if k == Key::Esc {
+            self.back();
+            return Ok(());
+        }
+        if page == Page::Palette
+            && let Key::Char(_) | Key::Backspace = k
+        {
+            if let Key::Char(c) = k {
+                self.palette.push(c);
+            } else {
+                self.palette.pop();
+            }
+            self.panels.last_mut().unwrap().pos = 0;
+            return Ok(());
+        }
+        let next = offset(pos, k, self.count(), self.page_size);
+        if next != pos {
+            self.panels.last_mut().unwrap().pos = next;
+            if page == Page::Rules {
+                self.refresh_suggestion();
+            }
+            return Ok(());
+        }
+        if matches!(k, Key::Left | Key::Right | Key::Char('h' | 'l')) {
+            let x = &mut self.panels.last_mut().unwrap().horizontal;
+            *x = if matches!(k, Key::Left | Key::Char('h')) {
+                x.saturating_sub(16)
+            } else {
+                x.saturating_add(16)
+            };
+            return Ok(());
+        }
+        let toggle = enter || k == Key::Char(' ');
+        match page {
+            Page::Settings => self.settings_key(k)?,
+            Page::Browser if toggle => {
+                let b = self.browser.as_ref().unwrap();
+                let field = b.field;
+                if pos == 0 || k == Key::Char(' ') {
+                    let selected = match pos {
+                        0 => b.path.as_path(),
+                        1 => b.path.parent().unwrap_or(&b.path),
+                        _ => &b.dirs[pos - 2],
+                    };
+                    let path = selected
+                        .to_str()
+                        .context("Only UTF-8 paths can be saved")?
+                        .to_owned();
+                    self.back();
+                    self.submit(field, &path)?;
+                } else {
+                    let path = if pos == 1 {
+                        b.path.parent().unwrap_or(&b.path).into()
+                    } else {
+                        b.dirs[pos - 2].clone()
+                    };
+                    self.browse(field, path);
+                }
+            }
+            Page::Profiles => match k {
+                Key::Enter if pos > 0 => {
+                    let name = self.selected_profile()?;
+                    self.config.current = self.config.settings.profiles[&name].clone();
+                    self.config.transient = false;
+                    self.workspace();
+                    self.table = Table::default();
+                    self.note = format!("Loaded {name} · scan to review");
+                }
+                Key::Enter | Key::Char('n') => self.edit(Field::Save, String::new()),
+                Key::Char('s') => self.ask(Confirm::Overwrite(self.selected_profile()?)),
+                Key::Char('r') => self.edit(Field::Rename, self.selected_profile()?),
+                Key::Char('d') => self.ask(Confirm::Delete(self.selected_profile()?)),
+                _ => (),
+            },
+            Page::Custom | Page::Rules => match k {
+                Key::Char('g') => {
+                    self.scope = if self.scope.is_some() {
+                        None
+                    } else {
+                        Some(self.table.row().context("No group in view")?.0)
+                    };
+                    self.refresh_suggestion();
+                }
+                Key::Char('!') => {
+                    if self.protect {
+                        self.ask(Confirm::Override);
+                    } else {
+                        self.protect = true;
+                        self.refresh_suggestion();
+                    }
+                }
+                Key::Enter if page == Page::Rules && pos == 10 => {
+                    self.open(Page::Custom);
+                    self.refresh_suggestion();
+                }
+                Key::Enter if page == Page::Rules || pos == 9 => self.apply()?,
+                Key::Char('a') => self.apply()?,
+                Key::Enter if pos < 5 => self.edit(
+                    Field::Criterion(pos),
+                    self.config.current.custom.values[pos].clone(),
+                ),
+                _ if toggle && page == Page::Custom => {
+                    let c = &mut self.config.current.custom;
+                    match pos {
+                        0..=4 => c.enabled[pos] = !c.enabled[pos],
+                        5 => c.regex = !c.regex,
+                        6 => c.sensitive = !c.sensitive,
+                        7 => c.remember = !c.remember,
+                        8 => self.selecting = !self.selecting,
+                        _ => (),
+                    }
+                    self.refresh_suggestion();
+                }
+                _ => (),
+            },
+            Page::Actions if enter => match pos {
+                0 => self.plan(Action::Trash)?,
+                1 => self.open(Page::Transfer),
+                2 => self.plan(Action::Hardlink)?,
+                3 => self.plan(Action::Symlink)?,
+                _ => self.plan(Action::Delete)?,
+            },
+            Page::Transfer => {
+                let t = &mut self.transfer;
+                match (k, pos) {
+                    (Key::Char('b'), _) => self.browse(Field::Destination, ".".into()),
+                    (_, 0) if enter => {
+                        let value = t
+                            .dest
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        self.edit(Field::Destination, value);
+                    }
+                    (_, 1) if toggle => t.copy = !t.copy,
+                    (_, 2) if toggle => t.preserve = !t.preserve,
+                    (_, 3) if toggle => t.rename = !t.rename,
+                    (_, 4) if enter => {
+                        let action = Action::Transfer {
+                            dest: t.dest.clone().context("Set destination")?,
+                            copy: t.copy,
+                            preserve: t.preserve,
+                            rename: t.rename,
+                        };
+                        self.plan(action)?
+                    }
+                    _ => (),
+                }
+            }
+            Page::Review if k == Key::Char('Y') => {
+                if self.plan.as_ref().unwrap().all_copies {
+                    self.ask(Confirm::All);
+                } else {
+                    self.execute();
+                }
+            }
+            Page::Palette | Page::Help if enter => {
+                let cmd = self
+                    .palette_entries()
+                    .get(pos)
+                    .context("No matching command")?
+                    .0;
+                self.back();
+                self.command(cmd)?;
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    fn command(&mut self, cmd: &str) -> Result<()> {
+        match cmd {
+            "quit" => {
+                if self.job.is_some() {
+                    self.ask(Confirm::Quit);
+                } else {
+                    self.done = true;
+                }
+            }
+            "cancel" => {
+                if let Some(j) = &self.job {
+                    j.stop.store(true, Ordering::Relaxed);
+                }
+            }
+            "help" | "palette" => {
+                self.palette.clear();
+                self.open(if cmd == "help" {
+                    Page::Help
+                } else {
+                    Page::Palette
+                });
+            }
+            "report" => self.open(Page::Report),
+            "sidebar" => {
+                self.sidebar = !(self.sidebar
+                    && (self.width >= 110 || self.force_sidebar || self.focus == Focus::Tools));
+                self.force_sidebar = self.sidebar && self.width < 110;
+                self.focus = Focus::Results;
+            }
+            "preview" => {
+                self.preview = !(self.preview
+                    && (self.width >= 100 || self.force_preview || self.focus == Focus::Preview));
+                self.force_preview = self.preview && self.width < 100;
+                self.focus = Focus::Results;
+                self.full = None;
+            }
+            "full" => {
+                self.focus = Focus::Results;
+                self.full = if self.full == Some(Full::Results) {
+                    None
+                } else {
+                    Some(Full::Results)
+                }
+            }
+            "image" => {
+                self.focus = Focus::Results;
+                self.full = if self.full == Some(Full::Preview) {
+                    None
+                } else {
+                    Some(Full::Preview)
+                }
+            }
+            _ if self.job.is_some() => bail!("Job active · scan settings and operations locked"),
+            "scan" => {
+                ensure!(
+                    !self.config.current.include.is_empty(),
+                    "Add an included directory first"
+                );
+                if self.table.selection.marked.is_empty() {
+                    self.scan();
+                } else {
+                    self.ask(Confirm::Scan);
+                }
+            }
+            "settings" => self.open(Page::Settings),
+            "filter" => self.edit(Field::Filter, self.table.query.filter.clone()),
+            _ if self.waiting() => bail!("Updating view…"),
+            "profiles" => {
+                ensure!(
+                    self.table.selection.marked.is_empty(),
+                    "Clear marks before switching profiles"
+                );
+                self.open(Page::Profiles);
+            }
+            "select" => {
+                ensure!(!self.table.rows.is_empty(), "No matching files");
+                self.scope = None;
+                self.protect = true;
+                self.selecting = true;
+                self.open(Page::Rules);
+                self.refresh_suggestion();
+            }
+            "actions" => {
+                ensure!(!self.table.selection.marked.is_empty(), "Mark files first");
+                self.open(Page::Actions);
+            }
+            "trash" => return self.plan(Action::Trash),
+            "groups" => {
+                self.table.query.groups = (self.table.query.groups + 1) % 3;
+                self.reindex();
+            }
+            "files" => {
+                self.table.query.files = (self.table.query.files + 1) % 3;
+                self.reindex();
+            }
+            "aliases" => {
+                self.table.query.aliases = !self.table.query.aliases;
+                self.reindex();
+            }
+            "next" | "previous" => self.table.jump(cmd == "next"),
+            "mark" => self.table.toggle()?,
+            "keeper" => self.table.set_keeper()?,
+            "details" => {
+                ensure!(self.table.member().is_some(), "Highlight a file");
+                self.open(Page::Details);
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    fn handle(&mut self, key: KeyEvent) -> Result<()> {
+        let k = key.code;
+        if self.quitting
+            || self.too_small && k != Key::Esc && !key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            return Ok(());
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if k == Key::Char('c') {
+                if self.job.is_some() {
+                    self.command("cancel")?;
+                } else if self.page().is_none() && self.editor.is_none() {
+                    self.command("quit")?;
+                }
+            }
+            return Ok(());
+        }
+        if self.job.is_some()
+            && (self.editor.is_some()
+                || matches!(
+                    self.page(),
+                    Some(Page::Settings | Page::Transfer | Page::Browser | Page::Actions)
+                ))
+        {
+            if k == Key::Esc {
+                self.command("cancel")?;
+            }
+            return Ok(());
+        }
+        if self.editor.is_some() {
+            return self.editor_key(k);
+        }
+        if self.page().is_some() {
+            return self.panel_key(k);
+        }
+        match k {
+            Key::Tab | Key::BackTab => {
+                let mut panes = vec![Focus::Results];
+                if self.preview {
+                    panes.push(Focus::Preview);
+                }
+                if self.sidebar {
+                    panes.push(Focus::Tools);
+                }
+                let pos = panes.iter().position(|&p| p == self.focus).unwrap_or(0);
+                self.focus =
+                    panes[(pos + if k == Key::Tab { 1 } else { panes.len() - 1 }) % panes.len()];
+                self.full = None;
+            }
+            Key::Esc => {
+                if self.full.take().is_none() {
+                    self.focus = Focus::Results;
+                    if self.job.is_none() && !self.table.query.filter.is_empty() {
+                        self.table.query.filter.clear();
+                        self.reindex();
+                    }
+                }
+            }
+            Key::Enter if self.focus == Focus::Tools => self.command(TOOLS[self.tool].0)?,
+            Key::Enter if self.focus == Focus::Preview => self.command("image")?,
+            Key::Enter => self.table.fold(None),
+            Key::Left | Key::Char('h') => self.table.fold(Some(true)),
+            Key::Right | Key::Char('l') => self.table.fold(Some(false)),
+            Key::Char(c) if self.config.settings.command(c).is_some() => {
+                self.command(self.config.settings.command(c).unwrap())?
+            }
+            _ if self.focus == Focus::Tools => {
+                self.tool = offset(self.tool, k, TOOLS.len(), self.page_size)
+            }
+            _ => {
+                self.table.cursor =
+                    offset(self.table.cursor, k, self.table.rows.len(), self.page_size)
+            }
+        }
+        Ok(())
+    }
+    pub fn key(&mut self, k: KeyEvent) {
+        self.note.clear();
+        if let Err(e) = self.handle(k) {
+            self.note = clean(&format!("{e:#}"));
+        }
+    }
+}

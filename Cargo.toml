@@ -1,0 +1,29 @@
+[package]
+name = "kijanka"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+chrono = "0.4"
+crossbeam-channel = "0.5"
+czkawka_core = "=12.0.2"
+image = { version = "0.25", default-features = false, features = ["jpeg","png","gif","webp","bmp","tiff"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "crossterm_0_29"] }
+ratatui-image = { version = "=12.0.0", default-features = false, features = ["crossterm"] }
+regex = "1"
+signal-hook = "0.3"
+rustix = { version = "1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+toml = "1"
+urlencoding = "2"
+
+[profile.dev]
+debug = 0
+
+# Core's debug dump prints directly over the alternate screen.
+[profile.dev.package.czkawka_core]
+debug-assertions = false

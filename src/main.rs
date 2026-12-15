@@ -1,0 +1,96 @@
+mod app;
+mod config;
+mod table;
+mod ui;
+
+use anyhow::{Result, ensure};
+use clap::Parser;
+use config::{Cli, Config};
+use kijanka::{model::clean, preview::Preview};
+use ratatui::crossterm::{
+    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind},
+    execute,
+};
+use std::{
+    io::{self, IsTerminal},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+fn run() -> Result<()> {
+    let args = Cli::parse();
+    let config = Config::load(&args)?;
+    ensure!(
+        io::stdin().is_terminal() && io::stdout().is_terminal(),
+        "Interactive terminal required; use ssh -t for a remote command"
+    );
+    let interrupted = Arc::new(AtomicBool::new(false));
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    for signal in [SIGTERM, SIGHUP, SIGINT] {
+        signal_hook::flag::register(signal, interrupted.clone())?;
+    }
+    let mut preview = Preview::new(
+        args.protocol
+            .as_deref()
+            .unwrap_or(&config.settings.protocol),
+    );
+    let mut app = app::App::new(config, args.scan);
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = execute!(io::stdout(), DisableBracketedPaste);
+            let _ = ratatui::try_restore();
+        }
+    }
+    let restore = Restore;
+    let mut term = ratatui::try_init()?;
+    execute!(io::stdout(), EnableBracketedPaste)?;
+    let mut redraw = true;
+    while !app.done {
+        if interrupted.load(Ordering::Relaxed) {
+            app.interrupt();
+            break;
+        }
+        redraw |= app.tick();
+        redraw |= preview.changed();
+        if redraw {
+            term.draw(|frame| ui::render(frame, &mut app, &mut preview))?;
+            redraw = false;
+        }
+        if event::poll(Duration::from_millis(32))? {
+            match event::read()? {
+                Event::Key(k)
+                    if k.kind == KeyEventKind::Press && !interrupted.load(Ordering::Relaxed) =>
+                {
+                    app.key(k);
+                    redraw = true;
+                }
+                Event::Resize(..) => {
+                    preview.hide();
+                    term.clear()?;
+                    redraw = true;
+                }
+                Event::Paste(s) => {
+                    app.paste(&s);
+                    redraw = true;
+                }
+                _ => (),
+            }
+        }
+    }
+    drop(term);
+    drop(restore);
+    if app.config.warning.is_none() && !interrupted.load(Ordering::Relaxed) {
+        app.config.persist()?;
+    }
+    Ok(())
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("kijanka: {}", clean(&format!("{e:#}")));
+        std::process::exit(1)
+    }
+}
