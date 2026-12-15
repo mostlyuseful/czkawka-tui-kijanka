@@ -29,6 +29,7 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub enum Action {
+    Rename,
     Trash,
     Delete,
     Hardlink,
@@ -45,6 +46,7 @@ impl Action {
     pub fn operation(&self) -> Operation {
         match self {
             Self::Trash => Operation::Trash,
+            Self::Rename => Operation::Rename,
             Self::Delete => Operation::Delete,
             Self::Hardlink => Operation::Hardlink,
             Self::Symlink => Operation::Symlink,
@@ -286,6 +288,7 @@ fn target(
     action: &Action,
     source: &Member,
     keeper: Option<&Member>,
+    finding: Option<&Finding>,
     roots: &[Anchor],
     reserved: &mut HashSet<PathBuf>,
     mapping: &mut String,
@@ -306,6 +309,22 @@ fn target(
         }
     }
     match action {
+        Action::Rename => {
+            let Some(Finding::Rename(dest)) = finding else {
+                bail!("no safe correction")
+            };
+            ensure!(
+                dest.parent() == path.parent() && dest.file_name().is_some() && path != dest,
+                "invalid correction"
+            );
+            mapping.push_str(&format!(" → {dest:?}"));
+            ensure!(available(dest, reserved)?, "destination conflict");
+            reserved.insert(dest.clone());
+            Ok(Some(Target {
+                path: dest.clone(),
+                anchor: source_dir,
+            }))
+        }
         Action::Transfer {
             dest,
             preserve,
@@ -382,6 +401,7 @@ pub fn plan(
         .collect::<Result<Vec<_>>>()?;
     let title = match &action {
         Action::Trash => "Trash (no immediate savings)",
+        Action::Rename => "Rename in place · skip conflicts · no overwrite",
         Action::Delete => "PERMANENT DELETE — irreversible",
         Action::Hardlink => "Hardlink — shared inode, metadata and future writes",
         Action::Symlink => "Symlink — moving or deleting a keeper breaks its links",
@@ -516,6 +536,7 @@ pub fn plan(
                 &action,
                 source,
                 retained.first().copied(),
+                finding.as_ref(),
                 &roots,
                 &mut reserved,
                 &mut mapping,
@@ -761,6 +782,24 @@ impl Worker {
         running(&self.stop)?;
         let mut removed = false;
         match self.action {
+            Action::Rename => {
+                let out = target.context("missing correction")?;
+                out.anchor.check()?;
+                ensure!(out.path.parent() == source.path.parent(), "wrong directory");
+                source.check()?;
+                running(&self.stop)?;
+                sys::renameat_with(
+                    &source.dir,
+                    name(source.path),
+                    &source.dir,
+                    name(&out.path),
+                    RenameFlags::NOREPLACE,
+                )?;
+                ensure!(
+                    Stamp::read(&out.path)?.id == source.stamp.id,
+                    "cannot verify renamed path; inspect destination"
+                );
+            }
             Action::Delete => {
                 source.remove()?;
                 removed = true;

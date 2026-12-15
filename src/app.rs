@@ -134,6 +134,22 @@ const OPTIONS: &[&str] = &[
     "Also non-graphic bytes",
     "Case-sensitive names",
     "Also require same size",
+    "PDF",
+    "Audio",
+    "Images",
+    "Archives",
+    "Fonts",
+    "Markup and data",
+    "Video · probe",
+    "Video · decode",
+    "Include extensionless",
+    "Lowercase extensions",
+    "Remove emoji",
+    "Trim surrounding space",
+    "Remove non-ASCII",
+    "Restrict punctuation",
+    "Allowed punctuation",
+    "Collapse repeated marks",
 ];
 const CRITERIA: [&str; 5] = [
     "Full path  *backup*",
@@ -168,6 +184,7 @@ const OPERATIONS: &[(Operation, &str, &str)] = &[
     (Operation::Hardlink, "hardlink", "Replace with hardlinks"),
     (Operation::Symlink, "symlink", "Replace with symlinks"),
     (Operation::Delete, "delete", "PERMANENT DELETE"),
+    (Operation::Rename, "rename", "Apply suggested names"),
 ];
 const PRESETS: [(&str, Rule); 10] = [
     ("Keep longest path", Rule::Longest),
@@ -1015,6 +1032,9 @@ impl App {
             Tool::Temporary => &[0, 1, 7, 22, 18, 19],
             Tool::EmptyFolders => &[1, 7, 19],
             Tool::InvalidSymlinks => &[0, 1, 5, 6, 7, 19],
+            Tool::BrokenFiles => &[0, 1, 2, 3, 5, 6, 7, 27, 28, 29, 30, 31, 32, 33, 34, 18, 19],
+            Tool::BadExtensions => &[0, 1, 2, 3, 5, 6, 7, 35, 18, 19],
+            Tool::BadNames => &[0, 1, 2, 3, 5, 6, 7, 36, 37, 38, 39, 40, 41, 42, 18, 19],
         }
     }
     pub fn items(&self) -> Vec<String> {
@@ -1054,6 +1074,22 @@ impl App {
                     check(p.filesystem.non_graphic).into(),
                     check(p.case_sensitive_names).into(),
                     check(p.match_size_with_name).into(),
+                    check(p.inspection.pdf).into(),
+                    check(p.inspection.audio).into(),
+                    check(p.inspection.image).into(),
+                    check(p.inspection.archive).into(),
+                    check(p.inspection.font).into(),
+                    check(p.inspection.markup).into(),
+                    check(p.inspection.video_probe).into(),
+                    check(p.inspection.video_decode).into(),
+                    check(p.inspection.no_extension).into(),
+                    check(p.inspection.lower_extension).into(),
+                    check(p.inspection.emoji).into(),
+                    check(p.inspection.trim).into(),
+                    check(p.inspection.ascii).into(),
+                    check(p.inspection.restrict).into(),
+                    p.inspection.allowed.clone(),
+                    check(p.inspection.repeated).into(),
                 ];
                 lines.extend(self.options().iter().map(|&i| match i {
                     19 => "Start scan".into(),

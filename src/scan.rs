@@ -1,5 +1,6 @@
 //! Core always traverses. Sampling uses its size candidates, never the full-hash pipeline.
 mod filesystem;
+mod inspection;
 use crate::model::{Evidence, Group, Member, Profile, Results, Stamp, Tool, bytes, clean, show};
 use crate::sampling::Cache;
 use anyhow::{Context, Result, bail, ensure};
@@ -17,6 +18,7 @@ use czkawka_core::{
     },
 };
 pub(crate) use filesystem::{empty_tree, invalid_link};
+pub use inspection::check_worker;
 use rayon::prelude::*;
 use std::{
     collections::BTreeMap,
@@ -591,7 +593,10 @@ pub fn run_reviewed(
         started,
     };
     if !profile.tool.grouped() {
-        job.filesystem(&mut result)?;
+        match profile.tool {
+            Tool::BadNames | Tool::BadExtensions | Tool::BrokenFiles => job.inspect(&mut result)?,
+            _ => job.filesystem(&mut result)?,
+        }
         ensure!(!cancelled(), "Scan cancelled");
         result
             .timings

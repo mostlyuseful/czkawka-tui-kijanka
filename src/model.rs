@@ -24,6 +24,9 @@ pub enum Tool {
     BigFiles,
     Temporary,
     InvalidSymlinks,
+    BrokenFiles,
+    BadNames,
+    BadExtensions,
 }
 
 impl Tool {
@@ -46,6 +49,9 @@ impl Tool {
             Self::BigFiles => "Big files",
             Self::Temporary => "Temporary",
             Self::InvalidSymlinks => "Invalid symlinks",
+            Self::BrokenFiles => "Broken files",
+            Self::BadNames => "Bad names",
+            Self::BadExtensions => "Bad extensions",
         }
     }
 
@@ -69,6 +75,8 @@ impl Tool {
                 &[Trash, Transfer, Delete]
             }
             Self::EmptyFolders | Self::InvalidSymlinks => &[Trash, Delete],
+            Self::BrokenFiles => &[Trash, Transfer, Delete],
+            Self::BadNames | Self::BadExtensions => &[Rename, Trash, Transfer, Delete],
         }
     }
 }
@@ -80,6 +88,7 @@ pub enum Operation {
     Hardlink,
     Symlink,
     Delete,
+    Rename,
 }
 
 impl Operation {
@@ -90,6 +99,7 @@ impl Operation {
             Self::Hardlink => "Replace with hardlinks",
             Self::Symlink => "Replace with symlinks",
             Self::Delete => "PERMANENT DELETE",
+            Self::Rename => "Apply suggested names",
         }
     }
 }
@@ -160,6 +170,7 @@ pub struct Profile {
     pub algorithm: Algorithm,
     pub tool: Tool,
     pub filesystem: Filesystem,
+    pub inspection: Inspection,
     pub case_sensitive_names: bool,
     pub match_size_with_name: bool,
     pub sample: Sampling,
@@ -187,6 +198,7 @@ impl Default for Profile {
             algorithm: Algorithm::Blake3,
             tool: Tool::Hash,
             filesystem: Filesystem::default(),
+            inspection: Inspection::default(),
             case_sensitive_names: false,
             match_size_with_name: false,
             sample: Sampling::default(),
@@ -203,6 +215,50 @@ impl Default for Profile {
         }
     }
 }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Inspection {
+    pub pdf: bool,
+    pub audio: bool,
+    pub image: bool,
+    pub archive: bool,
+    pub video_probe: bool,
+    pub video_decode: bool,
+    pub font: bool,
+    pub markup: bool,
+    pub no_extension: bool,
+    pub lower_extension: bool,
+    pub emoji: bool,
+    pub trim: bool,
+    pub ascii: bool,
+    pub restrict: bool,
+    pub allowed: String,
+    pub repeated: bool,
+}
+
+impl Default for Inspection {
+    fn default() -> Self {
+        Self {
+            pdf: true,
+            audio: true,
+            image: true,
+            archive: true,
+            video_probe: false,
+            video_decode: false,
+            font: true,
+            markup: true,
+            no_extension: false,
+            lower_extension: true,
+            emoji: true,
+            trim: true,
+            ascii: true,
+            restrict: true,
+            allowed: "_- .".into(),
+            repeated: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Filesystem {
@@ -309,6 +365,9 @@ pub enum Evidence {
     Temporary,
     EmptyFolders,
     InvalidSymlinks,
+    BrokenFiles,
+    BadNames,
+    BadExtensions,
 }
 
 impl Default for Evidence {
@@ -338,6 +397,9 @@ impl Profile {
             Tool::EmptyFolders => Evidence::EmptyFolders,
             Tool::Temporary => Evidence::Temporary,
             Tool::InvalidSymlinks => Evidence::InvalidSymlinks,
+            Tool::BadNames => Evidence::BadNames,
+            Tool::BadExtensions => Evidence::BadExtensions,
+            Tool::BrokenFiles => Evidence::BrokenFiles,
         }
     }
 }
@@ -354,6 +416,9 @@ impl Evidence {
             Self::EmptyFolders => Tool::EmptyFolders,
             Self::Temporary => Tool::Temporary,
             Self::InvalidSymlinks => Tool::InvalidSymlinks,
+            Self::BadNames => Tool::BadNames,
+            Self::BadExtensions => Tool::BadExtensions,
+            Self::BrokenFiles => Tool::BrokenFiles,
         }
     }
 
@@ -392,6 +457,7 @@ impl Evidence {
 pub enum Finding {
     EmptyTree(Vec<(PathBuf, Stamp)>),
     InvalidLink(PathBuf),
+    Rename(PathBuf),
 }
 
 #[derive(Debug, Clone, Default)]

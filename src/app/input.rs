@@ -204,7 +204,9 @@ impl App {
             Field::Filter => (),
             Field::Option(i) => {
                 let p = &mut self.config.current;
-                if matches!(i, 20 | 22) {
+                if i == 41 {
+                    p.inspection.allowed = value.into();
+                } else if matches!(i, 20 | 22) {
                     let mut opts = p.filesystem.clone();
                     if i == 20 {
                         opts.limit = value.trim().parse().context("Expected a file count")?;
@@ -359,6 +361,29 @@ impl App {
             }
             26 => {
                 p.match_size_with_name = !p.match_size_with_name;
+                return Ok(());
+            }
+            41 => p.inspection.allowed.clone(),
+            27..=42 => {
+                let setting = match i {
+                    27 => &mut p.inspection.pdf,
+                    28 => &mut p.inspection.audio,
+                    29 => &mut p.inspection.image,
+                    30 => &mut p.inspection.archive,
+                    31 => &mut p.inspection.font,
+                    32 => &mut p.inspection.markup,
+                    33 => &mut p.inspection.video_probe,
+                    34 => &mut p.inspection.video_decode,
+                    35 => &mut p.inspection.no_extension,
+                    36 => &mut p.inspection.lower_extension,
+                    37 => &mut p.inspection.emoji,
+                    38 => &mut p.inspection.trim,
+                    39 => &mut p.inspection.ascii,
+                    40 => &mut p.inspection.restrict,
+                    42 => &mut p.inspection.repeated,
+                    _ => unreachable!(),
+                };
+                *setting = !*setting;
                 return Ok(());
             }
             _ => bail!("Unknown option"),
@@ -660,6 +685,7 @@ impl App {
         match op {
             Operation::Trash => self.plan(Action::Trash)?,
             Operation::Delete => self.plan(Action::Delete)?,
+            Operation::Rename => self.plan(Action::Rename)?,
             Operation::Hardlink => self.plan(Action::Hardlink)?,
             Operation::Symlink => self.plan(Action::Symlink)?,
             Operation::Transfer => self.open(Page::Transfer),

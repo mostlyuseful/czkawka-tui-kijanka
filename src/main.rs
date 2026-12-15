@@ -21,6 +21,12 @@ use std::{
 };
 
 fn run() -> Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "--internal-check-inputs")
+    {
+        return kijanka::scan::check_worker();
+    }
     let args = Cli::parse();
     let config = Config::load(&args)?;
     ensure!(
