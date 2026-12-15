@@ -51,6 +51,13 @@ fn screen(app: &mut App, w: u16, h: u16) -> String {
         .map(|cell| cell.symbol())
         .collect()
 }
+fn interactive_scan(a: &mut App) {
+    press(a, "s");
+    wait(a);
+    assert_eq!(a.page(), Some(Page::Preflight), "{}", a.note);
+    send(a, Key::Enter);
+    wait(a);
+}
 fn scanned(path: &Path) -> App {
     let mut a = setup(path);
     let data = path.join("data");
@@ -60,8 +67,7 @@ fn scanned(path: &Path) -> App {
     }
     a.config.current.cache = false;
     a.config.current.include.push(data);
-    press(&mut a, "s");
-    wait(&mut a);
+    interactive_scan(&mut a);
     assert_eq!(a.table.rows.len(), 4, "{}", a.note);
     for phase in [
         "Core scan:",
@@ -168,8 +174,7 @@ fn sampled_profile_and_risk_prompt() {
             .current
             .sampled
     );
-    press(&mut a, "s");
-    wait(&mut a);
+    interactive_scan(&mut a);
     assert!(screen(&mut a, 80, 24).contains("SAMPLED"));
     press(&mut a, " o");
     send(&mut a, Key::End);
@@ -187,6 +192,124 @@ fn sampled_profile_and_risk_prompt() {
     wait(&mut a);
     assert!(!path.exists(), "{:?}", a.report);
     assert!(d.path().join("data/b.jpg").exists());
+}
+
+#[test]
+fn preflight_normalizes_before_traversal_and_preserves_marks_on_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = scanned(dir.path());
+    let root = dir.path().join("data");
+    let protected = root.join("ref");
+    let excluded = root.join("ignore");
+    for path in [&protected, &excluded] {
+        fs::create_dir(path).unwrap();
+    }
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    a.config
+        .current
+        .include
+        .extend([alias, protected.clone(), excluded.clone()]);
+    a.config.current.reference.push(protected.clone());
+    a.config.current.exclude.push(excluded.clone());
+    press(&mut a, " s");
+    wait(&mut a);
+    let frame = screen(&mut a, 120, 28);
+    assert!(frame.contains("Scan preflight"));
+    assert!(frame.contains("Resolved Include") && frame.contains("Redundant include"));
+    assert!(frame.contains("Reference ") && frame.contains("Exclude "));
+    assert!(frame.contains("Read-only inside include"));
+    assert_eq!(a.table.selection.marked.len(), 1);
+    send(&mut a, Key::Enter);
+    assert_eq!(a.page(), Some(Page::Confirm));
+    press(&mut a, "\x1b\x1b");
+    assert_eq!(a.table.selection.marked.len(), 1);
+    a.config.current.one_fs = true;
+    press(&mut a, "s");
+    wait(&mut a);
+    let lines = &a.preflight.as_ref().unwrap().lines;
+    for finding in [
+        "Ignored include (reference)",
+        "Ignored include (excluded)",
+        "ALL starting roots",
+    ] {
+        assert!(lines.iter().any(|l| l.contains(finding)), "{lines:?}");
+    }
+    fs::rename(&root, dir.path().join("old")).unwrap();
+    fs::create_dir_all(&protected).unwrap();
+    fs::create_dir(&excluded).unwrap();
+    press(&mut a, "\nY");
+    wait(&mut a);
+    assert!(a.note.contains("changed since preflight"), "{}", a.note);
+    assert!(a.table.rows.is_empty());
+}
+
+#[test]
+fn cli_auto_preflight_draws_effective_roots_then_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut initial = setup(dir.path());
+    initial.config.current.cache = false;
+    initial
+        .config
+        .current
+        .include
+        .push(dir.path().join("wrong"));
+    initial.config.persist().unwrap();
+    let data = dir.path().join("input");
+    fs::create_dir(&data).unwrap();
+    for file in ["a", "b"] {
+        fs::write(data.join(file), b"same").unwrap();
+    }
+    let args = Cli::parse_from(["kijanka", "--scan", data.to_str().unwrap()]);
+    let mut a = App::new(Config::open(&args, path).unwrap(), args.scan);
+    wait(&mut a);
+    assert_eq!(a.page(), Some(Page::Preflight));
+    assert!(screen(&mut a, 120, 24).contains(data.to_str().unwrap()));
+    assert!(a.after_draw());
+    wait(&mut a);
+    assert_eq!(a.table.rows.len(), 3);
+    assert!(a.report.iter().any(|l| l.contains(data.to_str().unwrap())));
+    assert!(!a.report.iter().any(|l| l.contains("wrong")));
+}
+
+#[test]
+fn palette_opens_previews_and_review_without_confirming() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = scanned(dir.path());
+    a.config
+        .settings
+        .bindings
+        .insert("selection_scope".into(), 'z');
+    for (i, (label, _)) in PRESETS.iter().enumerate() {
+        press(&mut a, &format!(":{label}\n"));
+        assert_eq!(a.page(), Some(Page::Rules), "{label}");
+        assert_eq!(a.pos(), i);
+        assert!(a.table.selection.marked.is_empty());
+        press(&mut a, "?");
+        assert!(screen(&mut a, 80, 24).contains("z  Switch group"));
+        press(&mut a, "\x1bg");
+        assert!(a.scope.is_none());
+        press(&mut a, "z");
+        assert!(a.scope.is_some());
+        send(&mut a, Key::Esc);
+    }
+    press(&mut a, ":custom\n");
+    assert_eq!(a.page(), Some(Page::Custom));
+    press(&mut a, "\x1b\x1b ");
+    for cmd in ["copy", "move", "trash", "hardlink", "symlink", "delete"] {
+        press(&mut a, &format!(":{cmd}\n"));
+        wait(&mut a);
+        if matches!(cmd, "move" | "copy") {
+            assert_eq!(a.page(), Some(Page::Transfer));
+            assert_eq!(a.transfer.copy, cmd == "copy");
+        } else {
+            assert_eq!(a.page(), Some(Page::Review), "{cmd}: {}", a.note);
+            assert!(a.plan.is_some());
+        }
+        send(&mut a, Key::Esc);
+        assert!(dir.path().join("data/a.jpg").is_file());
+    }
 }
 
 #[test]
@@ -276,10 +399,152 @@ fn real_scan_filter_and_confirm() {
     press(&mut a, "Y");
     wait(&mut a);
     assert_eq!(a.page(), Some(Page::Report));
-    assert!(a.table.rows.is_empty());
+    // The c.jpg filter and surviving originals remain reviewable.
+    assert_eq!(a.table.query.filter, "c.jpg");
+    assert_eq!(a.table.rows.len(), 2);
+    assert_eq!(a.table.data.groups[0].files.len(), 2);
+    press(&mut a, "\x1b\x1b");
+    wait(&mut a);
+    assert_eq!(a.table.rows.len(), 3);
+    assert!(a.table.selection.marked.is_empty());
+    send(&mut a, Key::End);
+    press(&mut a, " d");
+    wait(&mut a);
+    assert_eq!(a.page(), Some(Page::Review), "{}", a.note);
     assert!(!file.exists(), "{:?}", a.report);
     assert!(d.path().join("data/a.jpg").is_file());
 }
+#[test]
+fn reconcile_partial_batch_keeps_only_trustworthy_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = scanned(dir.path());
+    let root = dir.path().join("data");
+    for name in ["x", "y", "z"] {
+        fs::write(root.join(name), b"another").unwrap();
+    }
+    interactive_scan(&mut a);
+    let g = a
+        .table
+        .data
+        .groups
+        .iter()
+        .position(|g| g.files[0].stamp.size == 7)
+        .unwrap();
+    // The first group fails validation, the other loses one path. Confirm
+    // keeper and fold state are remapped even if group indices shift.
+    for path in ["a.jpg", "x"] {
+        a.table.cursor = a
+            .table
+            .rows
+            .iter()
+            .position(|r| {
+                r.1.is_some_and(|i| a.table.data.groups[r.0].files[i].path == root.join(path))
+            })
+            .unwrap();
+        press(&mut a, " ");
+    }
+    Arc::make_mut(&mut a.table.selection)
+        .keepers
+        .insert(g, root.join("z"));
+    a.table.fold(Some(true));
+    press(&mut a, "o");
+    send(&mut a, Key::End);
+    send(&mut a, Key::Enter);
+    wait(&mut a);
+    fs::write(root.join("a.jpg"), b"edit").unwrap();
+    press(&mut a, "Y");
+    wait(&mut a);
+    assert!(a.report.iter().any(|s| s.contains("uncertain state")));
+    assert!(!root.join("x").exists());
+    assert_eq!(fs::read(root.join("a.jpg")).unwrap(), b"edit");
+    assert_eq!(a.table.data.groups.len(), 1);
+    assert_eq!(a.table.selection.keepers[&0], root.join("z"));
+    assert_eq!(a.table.rows.len(), 1);
+    assert!(a.table.selection.marked.is_empty());
+}
+
+#[test]
+fn copy_skip_cancel_and_hardlink_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = scanned(dir.path());
+    let root = dir.path().join("data");
+    let dest = dir.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("a.jpg"), b"other").unwrap();
+    press(&mut a, " j ");
+    let transfer = || Action::Transfer {
+        dest: dest.clone(),
+        copy: true,
+        rename: false,
+        preserve: false,
+    };
+    a.plan(transfer()).unwrap();
+    wait(&mut a);
+    let plan = a.plan.take().unwrap();
+    let updates =
+        actions::execute_with_updates(plan, Arc::new(AtomicBool::new(true)), bounded(1).0);
+    assert!(a.table.reconcile(updates)[0].contains("Cancelled"));
+    assert_eq!(a.table.selection.marked.len(), 2);
+    a.plan(transfer()).unwrap();
+    wait(&mut a);
+    press(&mut a, "Y");
+    wait(&mut a);
+    assert_eq!(fs::read(dest.join("a.jpg")).unwrap(), b"other");
+    assert_eq!(fs::read(dest.join("b.jpg")).unwrap(), b"same");
+    assert_eq!(
+        a.table.selection.marked,
+        [root.join("a.jpg")].into_iter().collect()
+    );
+    assert_eq!(a.table.selection.logical, 4);
+    assert_eq!(a.table.selection.savings, 4);
+    assert_eq!(a.table.rows.len(), 4);
+    press(&mut a, "\x1bojj\n");
+    wait(&mut a);
+    press(&mut a, "Y");
+    wait(&mut a);
+    assert_eq!(a.table.index.counts, [2]);
+    assert!(a.table.selection.marked.is_empty());
+    assert_eq!(a.table.rows.len(), 3);
+    assert_eq!(
+        a.table.data.groups[0].files[0].stamp,
+        Stamp::read(&root.join("a.jpg")).unwrap()
+    );
+    assert_eq!(a.table.data.groups[0].files[0].stamp.links, 2);
+}
+
+#[test]
+fn equal_group_keys_use_smallest_native_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = scanned(dir.path());
+    let original = &a.table.data.groups[0];
+    let mut second = original.clone();
+    for f in &mut second.files {
+        f.path = PathBuf::from("/z").join(f.path.file_name().unwrap());
+    }
+    second.files[2].path = "/a".into();
+    for groups in [
+        vec![original.clone(), second.clone()],
+        vec![second.clone(), original.clone()],
+    ] {
+        let mut table = Table::new(
+            Results {
+                groups,
+                ..Default::default()
+            },
+            false,
+        );
+        for sort in 0..3 {
+            table.query.groups = sort;
+            table.index = Arc::new(Index::build(&table.data, &table.query));
+            table.rebuild();
+            assert_eq!(
+                table.data.groups[table.rows[0].0].files[2].path,
+                Path::new("/a")
+            );
+        }
+    }
+}
+
 #[test]
 fn new_reference_invalidates_plan_and_last_copy_needs_override() {
     let d = tempfile::tempdir().unwrap();

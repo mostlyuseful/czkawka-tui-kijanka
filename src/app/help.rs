@@ -7,12 +7,15 @@ impl App {
             let r = if pos < 3 { pos } else { self.root().unwrap().0 };
             return (
                 ROLES[r],
-                [
-                    "Search this directory for copies. Enter edits the path; b browses.",
-                    "Protect originals. Only show copies matching a reference file.",
-                    "Skip this entire subtree, even inside a reference directory.",
-                ][r]
-                    .into(),
+                format!(
+                    "{} Enter edits the path; {} browses.",
+                    [
+                        "Search this directory for copies.",
+                        "Protect originals. Only show copies matching a reference file.",
+                        "Skip this entire subtree, even inside a reference directory.",
+                    ][r],
+                    self.config.settings.key("setup_browse")
+                ),
             );
         }
         let i = pos - 3 - count;

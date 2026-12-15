@@ -29,6 +29,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Settings,
+    Preflight,
     Profiles,
     Rules,
     Custom,
@@ -37,6 +38,7 @@ pub enum Page {
     Browser,
     Palette,
     Help,
+    PanelHelp,
     Details,
     Report,
     Review,
@@ -139,6 +141,31 @@ const CRITERIA: [&str; 5] = [
     "KB  >=1024",
     "Local date  >=2020-01-01 12:00",
 ];
+#[derive(Clone, Copy)]
+enum Command {
+    Workspace(&'static str),
+    Preset(usize),
+    Custom,
+    Operation(&'static str),
+}
+
+impl Command {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Workspace(id) | Self::Operation(id) => id,
+            Self::Preset(i) => PRESETS[i].0,
+            Self::Custom => "custom",
+        }
+    }
+}
+
+const OPERATIONS: &[(&str, &str)] = &[
+    ("move", "Move files"),
+    ("copy", "Copy files"),
+    ("hardlink", "Replace with hardlinks"),
+    ("symlink", "Replace with symlinks"),
+    ("delete", "PERMANENT DELETE"),
+];
 const PRESETS: [(&str, Rule); 10] = [
     ("Keep longest path", Rule::Longest),
     ("Keep shortest path", Rule::Shortest),
@@ -171,9 +198,10 @@ pub struct Transfer {
 // A fresh pair of channels is the identity of each job. Superseded filter
 // requests drop their receivers; no stale response can reach a new request.
 enum Outcome {
+    Preflight(scan::Preflight, bool),
     Scanned(Table),
     Planned(Plan),
-    Executed(Vec<String>),
+    Executed(Table, Vec<String>),
     Browse(Browser),
     Completed(String, Vec<PathBuf>),
 }
@@ -212,6 +240,8 @@ pub struct App {
     pub config: Config,
     pub table: Table,
     scanned_profile: Option<Profile>,
+    pub preflight: Option<scan::Preflight>,
+    auto_start: bool,
     pub done: bool,
     pub note: String,
     pub panels: Vec<Panel>,
@@ -255,6 +285,8 @@ impl App {
             config,
             table: Table::default(),
             scanned_profile: None,
+            preflight: None,
+            auto_start: false,
             done: false,
             note: String::new(),
             panels: vec![],
@@ -295,7 +327,7 @@ impl App {
             app.open(Page::Report);
             app.note = "Invalid configuration · read-only".into();
         } else if scan_now {
-            app.scan();
+            app.prepare_scan(true);
         } else if app.config.current.include.is_empty() {
             app.open(Page::Settings);
         }
@@ -319,6 +351,10 @@ impl App {
     }
     fn back(&mut self) {
         match self.page() {
+            Some(Page::Preflight) => {
+                self.auto_start = false;
+                self.preflight = None;
+            }
             Some(Page::Review) => self.plan = None,
             Some(Page::Confirm) => self.confirm = None,
             Some(Page::Browser) => self.browser = None,
@@ -333,6 +369,8 @@ impl App {
         self.browser = None;
         self.confirm = None;
         self.plan = None;
+        self.auto_start = false;
+        self.preflight = None;
         self.full = None;
         self.focus = Focus::Results;
         self.refresh_suggestion();
@@ -375,7 +413,7 @@ impl App {
                     self.done = true;
                 }
             }
-            Confirm::Scan => self.scan(),
+            Confirm::Scan => self.begin_scan(),
             Confirm::All => self.execute(),
             Confirm::SampleRisk => {
                 self.plan.as_mut().unwrap().accept_sample_risk();
@@ -432,17 +470,32 @@ impl App {
         });
         self.second = 0;
     }
-    fn scan(&mut self) {
+    fn prepare_scan(&mut self, auto: bool) {
+        let p = self.config.current.clone();
+        self.start("Checking scan roots", false, move |_, _| {
+            Ok(Outcome::Preflight(scan::preflight(&p)?, auto))
+        });
+    }
+    // --scan still starts unattended, after the initial preflight frame.
+    pub fn after_draw(&mut self) -> bool {
+        if self.auto_start && self.page() == Some(Page::Preflight) {
+            self.begin_scan();
+            return true;
+        }
+        false
+    }
+    fn begin_scan(&mut self) {
+        let review = self.preflight.take().expect("reviewed scan roots");
         self.workspace();
         self.indexing = None;
         self.reindex_at = None;
         self.table = Table::default();
-        self.report.clear();
+        self.report = review.lines.clone();
         let p = self.config.current.clone();
         self.scanned_profile = Some(p.clone());
         self.start("Starting scan", false, move |stop, tx| {
             let start = Instant::now();
-            let data = scan::run(&p, stop.clone(), tx.clone())?;
+            let data = scan::run_reviewed(&p, stop.clone(), tx.clone(), Some(&review))?;
             let build = Instant::now();
             let _ = tx.try_send(format!("Building table · {} groups", data.groups.len()));
             let mut table = Table::new(data, p.aliases);
@@ -492,17 +545,38 @@ impl App {
         self.indexing = None;
         self.reindex_at = None;
         self.workspace();
-        self.table = Table::default();
+        let mut table = std::mem::take(&mut self.table);
         self.start("Validating files", true, move |stop, tx| {
-            Ok(Outcome::Executed(actions::execute(plan, stop, tx)))
+            let result = actions::execute_with_updates(plan, stop, tx.clone());
+            let _ = tx.try_send("Updating remaining groups".into());
+            let lines = table.reconcile(result);
+            Ok(Outcome::Executed(table, lines))
         });
     }
     fn finish(&mut self, outcome: Outcome) {
         match outcome {
+            Outcome::Preflight(review, auto) => {
+                if self.confirm.is_none() {
+                    self.preflight = Some(review);
+                    self.auto_start = auto;
+                    self.open(Page::Preflight);
+                }
+            }
             Outcome::Scanned(table) => {
+                let roots = std::mem::take(&mut self.report);
                 self.report = table.data.timings.clone();
                 let warnings = table.data.warnings.len();
-                self.report.extend(table.data.warnings.iter().cloned());
+                // Preflight warnings are also returned by the scan.
+                let seen: std::collections::HashSet<_> = roots.iter().collect();
+                self.report.extend(
+                    table
+                        .data
+                        .warnings
+                        .iter()
+                        .filter(|w| !seen.contains(w))
+                        .cloned(),
+                );
+                self.report.extend(roots);
                 self.note = if table.rows.is_empty() {
                     "No duplicates found".into()
                 } else {
@@ -525,11 +599,16 @@ impl App {
                 ));
                 self.table = table;
             }
-            Outcome::Executed(report) => {
+            Outcome::Executed(table, report) => {
                 self.workspace();
+                self.table = table;
                 self.report = report;
                 self.open(Page::Report);
-                self.note = "Batch ended · rescan before further operations".into();
+                let count = self.table.data.groups.len();
+                self.note = format!(
+                    "Batch ended · {count} group{} left · rescan to discover new paths",
+                    if count == 1 { "" } else { "s" }
+                );
             }
             Outcome::Planned(mut plan) => {
                 self.workspace();
@@ -780,12 +859,52 @@ impl App {
             .cloned()
             .context("No profile")
     }
-    pub fn palette_entries(&self) -> Vec<&'static (&'static str, char, &'static str)> {
+    fn palette_entries(&self) -> Vec<(Command, String)> {
         let needle = self.palette.to_lowercase();
-        COMMANDS
+        let global = COMMANDS.iter().map(|&(cmd, _, desc)| {
+            let key = self.config.settings.key(cmd);
+            let label = if key == ' ' {
+                "Space".into()
+            } else {
+                key.to_string()
+            };
+            (Command::Workspace(cmd), format!("{label:<7} {desc}"))
+        });
+        let rules = PRESETS
             .iter()
-            .filter(|(cmd, _, desc)| format!("{cmd} {desc}").to_lowercase().contains(&needle))
-            .collect()
+            .enumerate()
+            .map(|(i, (desc, _))| (Command::Preset(i), format!("Select  {desc}")));
+        let ops = OPERATIONS
+            .iter()
+            .map(|&(id, desc)| (Command::Operation(id), format!("Review  {desc}")));
+        let mut entries: Vec<_> = global
+            .chain(rules)
+            .chain([(Command::Custom, "Select  Custom Select / Unselect".into())])
+            .chain(ops)
+            .filter(|(cmd, desc)| {
+                cmd.name().contains(&needle) || desc.to_lowercase().contains(&needle)
+            })
+            .collect();
+        if !needle.is_empty() {
+            entries.sort_by_key(|(cmd, _)| cmd.name().to_lowercase() != needle);
+        }
+        entries
+    }
+    fn panel_help(&self) -> Vec<String> {
+        let prefix = match self.panels[self.panels.len() - 2].page {
+            Page::Settings => "setup_",
+            Page::Profiles => "profile_",
+            Page::Rules | Page::Custom => "selection_",
+            Page::Transfer => "transfer_",
+            _ => unreachable!(),
+        };
+        let mut lines: Vec<_> = config::PANEL_KEYS
+            .iter()
+            .filter(|(id, _, _)| id.starts_with(prefix))
+            .map(|(id, _, desc)| format!("{}  {desc}", self.config.settings.key(id)))
+            .collect();
+        lines.push("↑↓ / jk navigate · Enter activate · Esc back".into());
+        lines
     }
     pub fn items(&self) -> Vec<String> {
         let p = &self.config.current;
@@ -890,20 +1009,11 @@ impl App {
                     .chain(b.dirs.iter().map(|p| show(p.file_name().unwrap().as_ref())))
                     .collect()
             }
+            Page::PanelHelp => self.panel_help(),
             Page::Help | Page::Palette => self
                 .palette_entries()
-                .iter()
-                .map(|(cmd, _, d)| {
-                    let k = self.config.settings.key(cmd);
-                    format!(
-                        "{:<7} {d}",
-                        if k == ' ' {
-                            "Space".to_string()
-                        } else {
-                            k.to_string()
-                        }
-                    )
-                })
+                .into_iter()
+                .map(|(_, label)| label)
                 .collect(),
             Page::Details => {
                 if let Some(f) = self.table.member() {
@@ -935,13 +1045,14 @@ impl App {
                 }
             }
             Page::Confirm => vec![self.prompt()],
-            Page::Report | Page::Review => vec![],
+            Page::Report | Page::Review | Page::Preflight => vec![],
         }
     }
     fn count(&self) -> usize {
         match self.page() {
             Some(Page::Review) => self.plan.as_ref().unwrap().lines.len(),
             Some(Page::Report) => self.report.len(),
+            Some(Page::Preflight) => self.preflight.as_ref().unwrap().lines.len(),
             Some(Page::Browser) => self.browser.as_ref().unwrap().dirs.len() + 2,
             _ => self.items().len(),
         }

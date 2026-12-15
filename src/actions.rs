@@ -66,6 +66,7 @@ impl Plan {
 
 #[derive(Debug)]
 struct Batch {
+    index: usize,
     hash: String,
     retained: Vec<Member>, // reviewed keeper first
     items: Vec<Item>,
@@ -372,8 +373,9 @@ pub fn plan(
     let mut lines = vec![
         title.to_string(),
         format!(
-            "{} marks (including hidden); {} {:?} checks",
+            "{} mark{} (including hidden); {} {:?} checks",
             marked.len(),
+            if marked.len() == 1 { "" } else { "s" },
             if results.sampling.is_some() {
                 "fresh sampled"
             } else if strict {
@@ -458,6 +460,7 @@ pub fn plan(
             savings = savings.saturating_add(crate::review::savings(group, &eligible));
         }
         groups.push(Batch {
+            index,
             hash: group.hash.clone(),
             retained: retained.into_iter().cloned().collect(),
             items,
@@ -855,12 +858,21 @@ fn replace(source: &Checked<'_>, keeper: &Checked<'_>, hard: bool, stop: &Stop) 
     check_keeper()?;
     source.check()?;
     running(stop)?;
+    #[cfg(test)]
+    inject_link_failure(LinkFailure::Staged)?;
     // After exchange the temporary name holds the original. Never let a
     // destructor remove it if the syscall outcome or a post-check is uncertain.
     staged.disable_cleanup(true);
     let temp = name(staged.path());
     let recovery = parent(source.path).join(temp);
     let result = || -> Result<()> {
+        // Simulate the staged link disappearing at the syscall boundary;
+        // the real exchange must then fail without touching the original.
+        #[cfg(test)]
+        if LINK_FAILURE.get() == Some(LinkFailure::Exchange) {
+            LINK_FAILURE.set(None);
+            sys::unlinkat(&source.dir, temp, AtFlags::empty())?;
+        }
         sys::renameat_with(
             &source.dir,
             temp,
@@ -868,6 +880,8 @@ fn replace(source: &Checked<'_>, keeper: &Checked<'_>, hard: bool, stop: &Stop) 
             name(source.path),
             RenameFlags::EXCHANGE,
         )?;
+        #[cfg(test)]
+        inject_link_failure(LinkFailure::Exchanged)?;
         let old = Stamp::read(staged.path())?;
         ensure!(
             old.id == source.stamp.id
@@ -889,9 +903,63 @@ fn replace(source: &Checked<'_>, keeper: &Checked<'_>, hard: bool, stop: &Stop) 
     })
 }
 
+/// Keyed by the frozen scan's group IDs, not by report text or view order.
+/// Absent = untouched, None = uncertain, Some = surviving scan paths.
+#[derive(Default)]
+pub struct Execution {
+    pub lines: Vec<String>,
+    pub completed: HashSet<PathBuf>,
+    pub updates: HashMap<usize, Option<Vec<Member>>>,
+}
+
+impl Worker {
+    fn survivors(&self, batch: &Batch, completed: &HashSet<PathBuf>) -> Result<Vec<Member>> {
+        let mut files = Vec::new();
+        for f in batch
+            .retained
+            .iter()
+            .chain(batch.items.iter().map(|i| &i.source))
+        {
+            let mut expected = &f.stamp;
+            if completed.contains(&f.path) {
+                match self.action {
+                    Action::Transfer { copy: true, .. } => (),
+                    Action::Hardlink => expected = &batch.retained[0].stamp,
+                    _ => continue, // no longer a regular duplicate at this path
+                }
+            }
+            // Never bless an unexpected replacement with a new scan stamp.
+            let stamp = crate::scan::checked_stamp(&f.path)?;
+            ensure!(
+                stamp.id == expected.id
+                    && stamp.size == expected.size
+                    && stamp.mtime == expected.mtime
+                    && stamp.links == *self.links.get(&stamp.id).unwrap_or(&expected.links)
+                    && (stamp.ctime == expected.ctime || self.links.contains_key(&stamp.id)),
+                "unexpected change to {:?}",
+                f.path
+            );
+            files.push(Member {
+                path: f.path.clone(),
+                stamp,
+                reference: f.reference,
+            });
+        }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
+    }
+}
+
 pub fn execute(plan: Plan, stop: Stop, progress: Sender<String>) -> Vec<String> {
+    execute_with_updates(plan, stop, progress).lines
+}
+
+pub fn execute_with_updates(plan: Plan, stop: Stop, progress: Sender<String>) -> Execution {
+    let mut result = Execution::default();
+    let report = &mut result.lines;
     if plan.requires_sample_consent() {
-        return vec!["Cancelled: sampled match risk was not accepted".into()];
+        report.push("Cancelled: sampled match risk was not accepted".into());
+        return result;
     }
     let mut worker = Worker {
         sampling: plan.sampling,
@@ -903,8 +971,8 @@ pub fn execute(plan: Plan, stop: Stop, progress: Sender<String>) -> Vec<String> 
         stop,
         links: HashMap::new(),
     };
-    let mut report = Vec::new();
     let total: usize = plan.groups.iter().map(|g| g.items.len()).sum();
+    let mut started = 0;
     for batch in &plan.groups {
         worker.verified.clear();
         // With no keeper, establish equivalence before the first removal.
@@ -921,34 +989,74 @@ pub fn execute(plan: Plan, stop: Stop, progress: Sender<String>) -> Vec<String> 
                     i.mapping
                 )));
             }
+            started += batch.items.len();
+            result.updates.insert(batch.index, None);
             continue;
         }
+        let mut uncertain = false;
+        let mut changed = false;
         for item in &batch.items {
             if worker.stop.load(Ordering::Relaxed) {
-                report.push(format!("Cancelled; {} not started", total - report.len()));
-                return report;
+                break;
             }
-            let _ = progress.try_send(clean(&format!(
-                "{}/{} {}",
-                report.len() + 1,
-                total,
-                item.mapping
-            )));
-            let result = match &item.target {
+            started += 1;
+            let _ = progress.try_send(clean(&format!("{started}/{total} {}", item.mapping)));
+            let line = match &item.target {
                 Err(reason) => format!("SKIP {}: {reason}", item.mapping),
                 Ok(target) => match worker.run(batch, item, target.as_ref()) {
-                    Ok(()) => format!("OK {}", item.mapping),
-                    Err(e) => format!("FAILED {}: {e:#}", item.mapping),
+                    Ok(()) => {
+                        result.completed.insert(item.source.path.clone());
+                        changed = true;
+                        format!("OK {}", item.mapping)
+                    }
+                    Err(e) => {
+                        uncertain = true;
+                        format!("FAILED {}: {e:#}", item.mapping)
+                    }
                 },
             };
-            report.push(clean(&result));
+            report.push(clean(&line));
+        }
+        if uncertain {
+            result.updates.insert(batch.index, None);
+        } else if changed {
+            let update = worker.survivors(batch, &result.completed).map_err(|e| {
+                report.push(clean(&format!("Group {}: {e:#}", batch.index + 1)));
+            });
+            result.updates.insert(batch.index, update.ok());
+        }
+        if worker.stop.load(Ordering::Relaxed) {
+            break;
         }
     }
-    report
+    if started < total {
+        report.push(format!("Cancelled; {} not started", total - started));
+    }
+    result
 }
 
 #[cfg(test)]
-thread_local! {static INJECT_FULL:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+#[derive(Clone, Copy, PartialEq)]
+enum LinkFailure {
+    Staged,
+    Exchange,
+    Exchanged,
+}
+
+#[cfg(test)]
+thread_local! {
+    static INJECT_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LINK_FAILURE: std::cell::Cell<Option<LinkFailure>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn inject_link_failure(at: LinkFailure) -> Result<()> {
+    if LINK_FAILURE.get() == Some(at) {
+        LINK_FAILURE.set(None);
+        bail!("injected link failure");
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -1248,6 +1356,51 @@ mod tests {
         assert!(report[0].contains("hash mismatch") && report[1].starts_with("OK"));
         assert_eq!(fs::read(&f.paths[0]).unwrap(), b"changed");
         assert!(!f.paths[1].exists());
+    }
+
+    #[test]
+    fn link_failure_preserves_displaced_file_and_invalidates_group() {
+        for action in [Action::Symlink, Action::Hardlink] {
+            for at in [
+                LinkFailure::Staged,
+                LinkFailure::Exchange,
+                LinkFailure::Exchanged,
+            ] {
+                let f = Fixture::new();
+                let original = Stamp::read(&f.paths[0]).unwrap().id;
+                let keeper = Stamp::read(&f.paths[2]).unwrap().id;
+                LINK_FAILURE.set(Some(at));
+                let outcome = execute_with_updates(
+                    f.plan(action.clone(), 1),
+                    Arc::default(),
+                    crossbeam_channel::unbounded().0,
+                );
+                if at == LinkFailure::Exchange {
+                    assert!(outcome.lines[0].contains("replacement incomplete"));
+                    assert!(outcome.lines[0].contains("os error 2"));
+                } else {
+                    assert!(outcome.lines[0].contains("injected link failure"));
+                }
+                assert!(outcome.updates[&0].is_none());
+                let mut entries = fs::read_dir(parent(&f.paths[0]))
+                    .unwrap()
+                    .map(|r| r.unwrap().path())
+                    .filter(|p| p != &f.paths[0]);
+                let recovery = if at == LinkFailure::Exchanged {
+                    let path = entries.next().unwrap();
+                    assert!(name(&path).to_str().unwrap().starts_with(".kijanka-link-"));
+                    assert!(outcome.lines[0].contains(path.to_str().unwrap()));
+                    assert_eq!(fs::metadata(&f.paths[0]).unwrap().ino(), keeper.1);
+                    path
+                } else {
+                    f.paths[0].clone()
+                };
+                assert!(entries.next().is_none());
+                assert_eq!(Stamp::read(&recovery).unwrap().id, original);
+                assert_eq!(fs::read(&recovery).unwrap(), b"fixture");
+                assert_eq!(fs::read(&f.paths[2]).unwrap(), b"fixture");
+            }
+        }
     }
 
     #[test]

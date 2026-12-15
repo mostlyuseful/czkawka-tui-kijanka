@@ -252,22 +252,52 @@ fn panel(f: &mut Frame, app: &mut App, area: Rect) -> String {
     let panel = app.panel().unwrap();
     let pos = panel.pos;
     let page = panel.page;
+    let key = |id| app.config.settings.key(id);
+    let contextual;
     let (title, hint) = match page {
-        Page::Settings => (
-            "Scan setup · exclude > reference > include",
-            "Enter edit · b browse · r role · d remove · s scan · Esc close",
-        ),
-        Page::Profiles => (
-            "Profiles",
-            "Enter load · n new · s overwrite · r rename · d delete · Esc",
-        ),
-        Page::Rules => (
-            "Bulk selection · keep = mark all but one",
-            "Enter apply/open · g scope · ! keep-one override · Esc",
-        ),
+        Page::Settings => ("Scan setup · exclude > reference > include", {
+            contextual = format!(
+                "Enter edit · {} browse · {} role · {} remove · {} scan · {} help · Esc",
+                key("setup_browse"),
+                key("setup_role"),
+                key("setup_remove"),
+                key("setup_scan"),
+                key("help")
+            );
+            contextual.as_str()
+        }),
+        Page::Profiles => ("Profiles", {
+            contextual = format!(
+                "Enter load · {} new · {} overwrite · {} rename · {} delete · {} help · Esc",
+                key("profile_new"),
+                key("profile_overwrite"),
+                key("profile_rename"),
+                key("profile_delete"),
+                key("help")
+            );
+            contextual.as_str()
+        }),
+        Page::Rules => ("Bulk selection · keep = mark all but one", {
+            contextual = format!(
+                "Enter apply/open · {} scope · {} keep-one · {} help · Esc",
+                key("selection_scope"),
+                key("selection_override"),
+                key("help")
+            );
+            contextual.as_str()
+        }),
         Page::Custom => (
             "Custom · AND · = < <= > >= · DD-MM-YYYY or YYYY-MM-DD [HH:MM:SS]",
-            "Enter edit · Space toggle · g scope · ! keep-one · a apply · Esc",
+            {
+                contextual = format!(
+                    "Enter edit · Space toggle · {} scope · {} keep-one · {} apply · {} help · Esc",
+                    key("selection_scope"),
+                    key("selection_override"),
+                    key("selection_apply"),
+                    key("help")
+                );
+                contextual.as_str()
+            },
         ),
         Page::Browser => (
             "Choose directory",
@@ -277,10 +307,15 @@ fn panel(f: &mut Frame, app: &mut App, area: Rect) -> String {
             "Operations on ALL marked paths",
             "Enter plan · Esc back · Set keeper on an unmarked result first",
         ),
-        Page::Transfer => (
-            "Move / copy",
-            "Enter edit · Space toggle · b browse · Esc back",
-        ),
+        Page::Transfer => ("Move / copy", {
+            contextual = format!(
+                "Enter edit · Space toggle · {} browse · {} help · Esc back",
+                key("transfer_browse"),
+                key("help")
+            );
+            contextual.as_str()
+        }),
+        Page::PanelHelp => ("Panel shortcuts", "Esc back"),
         Page::Help => (
             "Commands · arrows/hjkl · Tab panes · Enter fold · tmux survives SSH loss",
             "Enter run · PgUp/PgDn scroll · Esc back",
@@ -288,6 +323,10 @@ fn panel(f: &mut Frame, app: &mut App, area: Rect) -> String {
         Page::Palette => (
             "Find a command",
             "Type to search · ↑↓ choose · Enter run · Esc back",
+        ),
+        Page::Preflight => (
+            "Scan preflight · effective roots",
+            "Enter start · Esc back · ↑↓ scroll · ←→ horizontal",
         ),
         Page::Report => ("Report", "↑↓ or PgUp/PgDn · ←→ horizontal · Esc close"),
         Page::Details => ("File details", "←→ horizontal · Esc close"),
@@ -354,6 +393,7 @@ fn panel(f: &mut Frame, app: &mut App, area: Rect) -> String {
     let lines = match page {
         Page::Review => &app.plan.as_ref().unwrap().lines,
         Page::Report => &app.report,
+        Page::Preflight => &app.preflight.as_ref().unwrap().lines,
         _ => {
             items = app.items();
             &items

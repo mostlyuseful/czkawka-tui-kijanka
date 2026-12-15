@@ -48,6 +48,21 @@ fn run() -> Result<()> {
     let restore = Restore;
     let mut term = ratatui::try_init()?;
     execute!(io::stdout(), EnableBracketedPaste)?;
+    // Crossterm's Unix reader can spin on EOF after a PTY hangup. Keep it
+    // off the owner of the cancellation flags and terminal restoration. The
+    // bounded reader is process-scoped; never wait for input to join on exit.
+    let (keys, input) = crossbeam_channel::bounded(16);
+    std::thread::Builder::new()
+        .name("terminal-input".into())
+        .spawn(move || {
+            loop {
+                let event = event::read();
+                let failed = event.is_err();
+                if keys.send(event).is_err() || failed {
+                    break;
+                }
+            }
+        })?;
     let mut redraw = true;
     while !app.done {
         if interrupted.load(Ordering::Relaxed) {
@@ -58,10 +73,14 @@ fn run() -> Result<()> {
         redraw |= preview.changed();
         if redraw {
             term.draw(|frame| ui::render(frame, &mut app, &mut preview))?;
-            redraw = false;
+            redraw = app.after_draw();
         }
-        if event::poll(Duration::from_millis(32))? {
-            match event::read()? {
+        match input.recv_timeout(Duration::from_millis(32)) {
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("Terminal input stopped")
+            }
+            Ok(event) => match event? {
                 Event::Key(k)
                     if k.kind == KeyEventKind::Press && !interrupted.load(Ordering::Relaxed) =>
                 {
@@ -70,7 +89,8 @@ fn run() -> Result<()> {
                 }
                 Event::Resize(..) => {
                     preview.hide();
-                    term.clear()?;
+                    // Fullscreen draw autoresizes and clears the viewport.
+                    // clear() would compete with the reader for a cursor reply.
                     redraw = true;
                 }
                 Event::Paste(s) => {
@@ -78,7 +98,7 @@ fn run() -> Result<()> {
                     redraw = true;
                 }
                 _ => (),
-            }
+            },
         }
     }
     drop(term);

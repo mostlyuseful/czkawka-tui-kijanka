@@ -36,9 +36,11 @@ impl Index {
                 .reserve(data.groups.iter().map(|g| g.files.len()).sum());
         }
         let mut ids = HashSet::new();
+        let mut first_paths = Vec::with_capacity(data.groups.len());
         let needle = q.filter.to_lowercase();
         for (g, group) in data.groups.iter().enumerate() {
             let files = &group.files;
+            first_paths.push(files.iter().map(|f| &f.path).min().unwrap());
             ids.clear();
             let mut visible = Vec::with_capacity(files.len());
             // Always represent a shared inode by a protected name first.
@@ -87,11 +89,14 @@ impl Index {
             index.ordered.push((g, visible));
         }
         index.ordered.sort_by_key(|(g, _)| {
-            Reverse(match q.groups {
-                1 => data.groups[*g].files[0].stamp.size,
-                2 => index.counts[*g] as u64,
-                _ => index.potential[*g],
-            })
+            (
+                Reverse(match q.groups {
+                    1 => data.groups[*g].files[0].stamp.size,
+                    2 => index.counts[*g] as u64,
+                    _ => index.potential[*g],
+                }),
+                first_paths[*g],
+            )
         });
         index
     }
@@ -221,6 +226,81 @@ impl Table {
         t.cursor = usize::from(t.rows.len() > 1);
         t
     }
+    /// Called off the UI thread after the file worker finishes. Only surviving
+    /// scan paths are eligible; discovering new copies requires a fresh scan.
+    pub fn reconcile(&mut self, mut result: kijanka::actions::Execution) -> Vec<String> {
+        let old_row = self.row();
+        let old_path = self.member().map(|m| m.path.clone());
+        let mut cursor = None;
+        let mut selection = Selection::default();
+        let mut folded = HashSet::new();
+        let data = Arc::make_mut(&mut self.data);
+        let mut groups = Vec::with_capacity(data.groups.len());
+        for (old, mut group) in std::mem::take(&mut data.groups).into_iter().enumerate() {
+            if let Some(update) = result.updates.remove(&old) {
+                let Some(files) = update else {
+                    result.lines.push(format!(
+                        "Group {} removed from view: uncertain state; rescan before retrying",
+                        old + 1
+                    ));
+                    continue;
+                };
+                if !kijanka::scan::eligible(&files, &data.references) {
+                    continue;
+                }
+                group.files = files;
+            }
+            let g = groups.len();
+            if self.folded.contains(&old) {
+                folded.insert(g);
+            }
+            if old_row.is_some_and(|row| row.0 == old) {
+                cursor = Some(Row(
+                    g,
+                    group
+                        .files
+                        .iter()
+                        .position(|f| Some(&f.path) == old_path.as_ref()),
+                ));
+            }
+            let keeper = self.selection.keepers.get(&old);
+            for f in &group.files {
+                if self.selection.marked.contains(&f.path) && !result.completed.contains(&f.path) {
+                    selection.marked.insert(f.path.clone());
+                    selection.logical = selection.logical.saturating_add(f.stamp.size);
+                }
+            }
+            if let Some(f) = group
+                .files
+                .iter()
+                .filter(|f| !selection.marked.contains(&f.path))
+                .min_by_key(|f| (Some(&f.path) != keeper, !f.reference, &f.path))
+            {
+                selection.keepers.insert(g, f.path.clone());
+            }
+            selection.savings = selection
+                .savings
+                .saturating_add(review::savings(&group, &selection.marked));
+            groups.push(group);
+        }
+        data.groups = groups;
+        self.index = Arc::new(Index::build(data, &self.query));
+        self.selection = Arc::new(selection);
+        self.folded = folded;
+        self.rows.clear();
+        let fallback = self.cursor;
+        self.rebuild();
+        self.cursor = cursor
+            .and_then(|row| {
+                self.rows
+                    .iter()
+                    .position(|r| *r == row)
+                    .or_else(|| self.rows.iter().position(|r| r.0 == row.0))
+            })
+            .unwrap_or_else(|| fallback.min(self.rows.len().saturating_sub(1)));
+        result.lines
+    }
+
     pub fn rebuild(&mut self) {
         let old = self.row();
         self.rows.clear();

@@ -125,7 +125,20 @@ fn cache_dir(profile: &Profile, protected: &[PathBuf]) -> Result<PathBuf> {
     Ok(dir.clone())
 }
 
+/// The review includes native identities, not just escaped display paths.
+/// Rebuild it in the scan worker rather than trusting a stale path resolution.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Preflight {
+    pub lines: Vec<String>,
+    roots: Vec<(PathBuf, u64, u64)>,
+}
+
+pub fn preflight(profile: &Profile) -> Result<Preflight> {
+    Ok(prepare(profile, &mut Results::default())?.review)
+}
+
 struct Prepared {
+    review: Preflight,
     core: DuplicateFinder,
     included: Vec<PathBuf>,
     excluded: Vec<PathBuf>,
@@ -150,11 +163,46 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
     let mut included = roots("included", &p.include)?;
     let mut excluded = roots("excluded", &p.exclude)?;
     let mut refs = roots("reference", &p.reference)?;
-    normalize(&mut excluded, true);
+    let mut review = Preflight::default();
+    let mut notices = Vec::new();
+    for (role, requested, resolved) in [
+        ("Include", &p.include, &included),
+        ("Reference", &p.reference, &refs),
+        ("Exclude", &p.exclude, &excluded),
+    ] {
+        for (src, path) in requested.iter().zip(resolved) {
+            let meta = path.metadata()?;
+            review.roots.push((path.clone(), meta.dev(), meta.ino()));
+            if src != path {
+                notices.push(format!("Resolved {role} {} → {}", show(src), show(path)));
+            }
+        }
+    }
+    let mut compact = |paths: &mut Vec<PathBuf>, nested, role| {
+        let before = paths.clone();
+        normalize(paths, nested);
+        let mut seen = std::collections::HashSet::new();
+        for path in before {
+            if paths.binary_search(&path).is_err() || !seen.insert(path.clone()) {
+                notices.push(format!("Redundant {role} (covered): {}", show(&path)));
+            }
+        }
+    };
+    let collapse = p.recursive && !p.one_fs;
+    compact(&mut excluded, true, "exclude");
+    compact(&mut included, collapse, "include");
+    compact(&mut refs, collapse, "reference");
     // Exclusions suppress traversal, not destination protection: even an
     // excluded reference must remain read-only during a later move/copy.
     let mut active_refs = refs.clone();
-    active_refs.retain(|r| !under(r, &excluded));
+    active_refs.retain(|r| {
+        if under(r, &excluded) {
+            notices.push(format!("Excluded reference (still protected): {}", show(r)));
+            false
+        } else {
+            true
+        }
+    });
     ensure!(
         refs.is_empty() || !active_refs.is_empty(),
         "All references are excluded; adjust exclusions or remove reference mode"
@@ -165,7 +213,17 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
             .push("Excluded subtrees take precedence over overlapping references".into());
     }
     let before = included.len();
-    included.retain(|r| !under(r, &excluded) && !under(r, &refs));
+    included.retain(|r| {
+        let reason = if under(r, &excluded) {
+            "excluded"
+        } else if under(r, &refs) {
+            "reference"
+        } else {
+            return true;
+        };
+        notices.push(format!("Ignored include ({reason}): {}", show(r)));
+        false
+    });
     ensure!(
         !included.is_empty(),
         "Add an included directory outside exclusions and references"
@@ -174,6 +232,42 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
         result
             .warnings
             .push("Ignored included roots covered by exclusions or reference protection".into());
+    }
+    review
+        .lines
+        .push("Precedence: exclude > reference > include".into());
+    for r in &included {
+        review.lines.push(format!("Include   {}", show(r)));
+    }
+    for r in &active_refs {
+        review.lines.push(format!("Reference {}", show(r)));
+        if under(r, &included) {
+            notices.push(format!("Read-only inside include: {}", show(r)));
+        }
+    }
+    for r in &excluded {
+        review.lines.push(format!("Exclude   {}", show(r)));
+    }
+    review.lines.extend(notices);
+    if p.one_fs {
+        review
+            .lines
+            .push("One filesystem: Core allows devices of ALL starting roots.".into());
+    }
+    if !p.recursive {
+        review
+            .lines
+            .push("Not recursive: direct files of each starting root only.".into());
+    }
+    if !refs.is_empty() {
+        review
+            .lines
+            .push("Only groups with a reference and an ordinary copy are shown.".into());
+    }
+    if let Some(sample) = p.sampled.then_some(p.sample) {
+        review
+            .lines
+            .push(format!("{} · differences may be missed", sample.label()));
     }
     // Keep explicit nested traversal roots in nonrecursive/one-filesystem mode.
     // The latter uses Core's set of devices across all starting directories.
@@ -191,6 +285,11 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
                 );
                 if p.sampled {
                     sample_cache = Some(dir.clone());
+                }
+                if under(&dir, &included) && !under(&dir, &excluded) {
+                    review
+                        .lines
+                        .push(format!("Exclude   {} (cache)", show(&dir)));
                 }
                 excluded.push(dir);
                 !p.sampled
@@ -233,7 +332,14 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
         "{}",
         clean(&messages.warnings.join("; "))
     );
+    ensure!(
+        messages.errors.is_empty(),
+        "{}",
+        clean(&messages.errors.join("; "))
+    );
+    review.lines.extend(result.warnings.iter().cloned());
     Ok(Prepared {
+        review,
         core,
         included,
         excluded,
@@ -273,28 +379,31 @@ fn status(data: ProgressData) -> String {
     line
 }
 
-fn member(entry: &DuplicateEntry, refs: &[PathBuf]) -> Result<Member> {
+pub(crate) fn checked_stamp(path: &Path) -> Result<Stamp> {
     // Resolve every component once, in the kernel. O_PATH never reads content.
     // NO_SYMLINKS alone would still allow /root/../x.
     use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
     ensure!(
-        entry.path.is_absolute()
-            && !entry
-                .path
+        path.is_absolute()
+            && !path
                 .components()
                 .any(|c| c == std::path::Component::ParentDir),
         "unexpected candidate path"
     );
     let file = fs::File::from(openat2(
         CWD,
-        &entry.path,
+        path,
         OFlags::PATH,
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS,
     )?);
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "not a regular file");
-    let stamp = Stamp::from_meta(&meta);
+    Ok(Stamp::from_meta(&meta))
+}
+
+fn member(entry: &DuplicateEntry, refs: &[PathBuf]) -> Result<Member> {
+    let stamp = checked_stamp(&entry.path)?;
     ensure!(
         stamp.size == entry.size && stamp.mtime.0.max(0) as u64 == entry.modified_date,
         "changed during scan"
@@ -306,7 +415,7 @@ fn member(entry: &DuplicateEntry, refs: &[PathBuf]) -> Result<Member> {
     })
 }
 
-fn eligible(files: &[Member], refs: &[PathBuf]) -> bool {
+pub fn eligible(files: &[Member], refs: &[PathBuf]) -> bool {
     files.len() >= 2
         && files.iter().any(|f| f.stamp.id != files[0].stamp.id)
         && (refs.is_empty()
@@ -314,6 +423,15 @@ fn eligible(files: &[Member], refs: &[PathBuf]) -> bool {
 }
 
 pub fn run(profile: &Profile, stop: Arc<AtomicBool>, progress: Sender<String>) -> Result<Results> {
+    run_reviewed(profile, stop, progress, None)
+}
+
+pub fn run_reviewed(
+    profile: &Profile,
+    stop: Arc<AtomicBool>,
+    progress: Sender<String>,
+    expected: Option<&Preflight>,
+) -> Result<Results> {
     let started = Instant::now();
     let cancelled = || stop.load(Ordering::Relaxed);
     ensure!(!cancelled(), "Scan cancelled");
@@ -328,11 +446,16 @@ pub fn run(profile: &Profile, stop: Arc<AtomicBool>, progress: Sender<String>) -
     };
     let _ = progress.try_send("[...] Checking directories".into());
     let Prepared {
+        review,
         mut core,
         included,
         excluded,
         sample_cache,
     } = prepare(profile, &mut result)?;
+    ensure!(
+        expected.is_none_or(|e| *e == review),
+        "Directories or exclusions changed since preflight; review again"
+    );
     ensure!(!cancelled(), "Scan cancelled");
     let core_start = Instant::now();
     result

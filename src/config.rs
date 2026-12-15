@@ -72,6 +72,27 @@ pub const COMMANDS: &[(&str, char, &str)] = &[
     ("palette", ':', "Search commands"),
     ("quit", 'q', "Quit"),
 ];
+// Within a panel, keys may be reused from the workspace or another panel.
+// Navigation, editing keys and destructive confirmation letters stay fixed.
+pub const PANEL_KEYS: &[(&str, char, &str)] = &[
+    ("setup_browse", 'b', "Browse for a directory"),
+    ("setup_role", 'r', "Change directory role"),
+    ("setup_remove", 'd', "Remove directory from setup"),
+    ("setup_scan", 's', "Review effective roots before scanning"),
+    ("profile_new", 'n', "Save current setup as a new profile"),
+    (
+        "profile_overwrite",
+        's',
+        "Overwrite the highlighted profile",
+    ),
+    ("profile_rename", 'r', "Rename profile"),
+    ("profile_delete", 'd', "Delete profile"),
+    ("selection_scope", 'g', "Switch group / filtered scope"),
+    ("selection_override", '!', "Change keep-one protection"),
+    ("selection_apply", 'a', "Apply selection preview"),
+    ("transfer_browse", 'b', "Browse for a destination"),
+];
+
 pub const PROTOCOLS: [&str; 6] = ["auto", "kitty", "sixel", "iterm2", "blocks", "text"];
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -97,10 +118,14 @@ impl Default for Settings {
 }
 impl Settings {
     pub fn key(&self, cmd: &str) -> char {
-        self.bindings
-            .get(cmd)
-            .copied()
-            .unwrap_or_else(|| COMMANDS.iter().find(|k| k.0 == cmd).unwrap().1)
+        self.bindings.get(cmd).copied().unwrap_or_else(|| {
+            COMMANDS
+                .iter()
+                .chain(PANEL_KEYS)
+                .find(|k| k.0 == cmd)
+                .unwrap()
+                .1
+        })
     }
     pub fn command(&self, key: char) -> Option<&'static str> {
         COMMANDS.iter().find(|k| self.key(k.0) == key).map(|k| k.0)
@@ -124,9 +149,23 @@ impl Settings {
                 "Conflicting or reserved binding: {cmd} = {key:?}"
             );
         }
+        let mut local = HashSet::new();
+        for (cmd, _, _) in PANEL_KEYS {
+            let key = self.key(cmd);
+            let (panel, _) = cmd.split_once('_').unwrap();
+            ensure!(
+                !key.is_whitespace()
+                    && !key.is_control()
+                    && clean(&key.to_string()) == key.to_string()
+                    && !"hjkl".contains(key)
+                    && key != self.key("help")
+                    && local.insert((panel, key)),
+                "Conflicting or reserved binding: {cmd} = {key:?}"
+            );
+        }
         for cmd in self.bindings.keys() {
             ensure!(
-                COMMANDS.iter().any(|k| k.0 == cmd),
+                COMMANDS.iter().chain(PANEL_KEYS).any(|k| k.0 == cmd),
                 "Unknown binding: {cmd}"
             );
         }
@@ -477,6 +516,25 @@ mod tests {
         assert!(Cli::try_parse_from(["kijanka", "--sampled", "--sample-blocks", "1K"]).is_err());
         Ok(())
     }
+    #[test]
+    fn contextual_bindings_conflict_only_in_their_panel() -> Result<()> {
+        let mut settings = Settings::default();
+        for name in [
+            "setup_browse",
+            "transfer_browse",
+            "profile_new",
+            "selection_apply",
+        ] {
+            settings.bindings.insert(name.into(), 'c');
+        }
+        settings.validate()?;
+        for key in ['c', 'j', '?', ' ', '\n'] {
+            settings.bindings.insert("setup_remove".into(), key);
+            assert!(settings.validate().is_err(), "{key:?}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn config_roundtrip() -> Result<()> {
         let d = tempfile::tempdir()?;

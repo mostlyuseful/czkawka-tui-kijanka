@@ -344,18 +344,18 @@ impl App {
             None
         };
         match k {
-            Key::Char('b') => {
+            Key::Char(c) if c == self.config.settings.key("setup_browse") => {
                 let field = chosen.context("Highlight a directory row")?;
                 self.browse(
                     field,
                     root.map(|v| v.2).unwrap_or_else(|| PathBuf::from(".")),
                 );
             }
-            Key::Char('d') | Key::Delete => {
+            _ if k == Key::Delete || k == Key::Char(self.config.settings.key("setup_remove")) => {
                 let (r, i, _) = root.context("Choose a directory to remove")?;
                 self.role_mut(r).remove(i);
             }
-            Key::Char('r') => {
+            Key::Char(c) if c == self.config.settings.key("setup_role") => {
                 let (r, i, _) = root.context("Choose a directory to change its role")?;
                 let path = self.role_mut(r).remove(i);
                 let new = (r + 1) % 3;
@@ -363,7 +363,7 @@ impl App {
                 let at = self.roots().take_while(|(role, _, _)| *role <= new).count() + 2;
                 self.panels.last_mut().unwrap().pos = at;
             }
-            Key::Char('s') => self.command("scan")?,
+            Key::Char(c) if c == self.config.settings.key("setup_scan") => self.command("scan")?,
             Key::Enter | Key::Char(' ') => {
                 if let Some(field @ Field::Root(..)) = chosen {
                     self.edit(
@@ -392,6 +392,15 @@ impl App {
         }
         if k == Key::Esc {
             self.back();
+            return Ok(());
+        }
+        let bindings = &self.config.settings;
+        if matches!(
+            page,
+            Page::Settings | Page::Profiles | Page::Transfer | Page::Rules | Page::Custom
+        ) && k == Key::Char(bindings.key("help"))
+        {
+            self.open(Page::PanelHelp);
             return Ok(());
         }
         if page == Page::Palette
@@ -425,6 +434,13 @@ impl App {
         let toggle = enter || k == Key::Char(' ');
         match page {
             Page::Settings => self.settings_key(k)?,
+            Page::Preflight if enter => {
+                if self.table.selection.marked.is_empty() {
+                    self.begin_scan();
+                } else {
+                    self.ask(Confirm::Scan);
+                }
+            }
             Page::Browser if toggle => {
                 let b = self.browser.as_ref().unwrap();
                 let field = b.field;
@@ -458,14 +474,22 @@ impl App {
                     self.table = Table::default();
                     self.note = format!("Loaded {name} · scan to review");
                 }
-                Key::Enter | Key::Char('n') => self.edit(Field::Save, String::new()),
-                Key::Char('s') => self.ask(Confirm::Overwrite(self.selected_profile()?)),
-                Key::Char('r') => self.edit(Field::Rename, self.selected_profile()?),
-                Key::Char('d') => self.ask(Confirm::Delete(self.selected_profile()?)),
+                _ if enter || k == Key::Char(bindings.key("profile_new")) => {
+                    self.edit(Field::Save, String::new())
+                }
+                Key::Char(c) if c == bindings.key("profile_overwrite") => {
+                    self.ask(Confirm::Overwrite(self.selected_profile()?))
+                }
+                Key::Char(c) if c == bindings.key("profile_rename") => {
+                    self.edit(Field::Rename, self.selected_profile()?)
+                }
+                Key::Char(c) if c == bindings.key("profile_delete") => {
+                    self.ask(Confirm::Delete(self.selected_profile()?))
+                }
                 _ => (),
             },
             Page::Custom | Page::Rules => match k {
-                Key::Char('g') => {
+                Key::Char(c) if c == bindings.key("selection_scope") => {
                     self.scope = if self.scope.is_some() {
                         None
                     } else {
@@ -473,7 +497,7 @@ impl App {
                     };
                     self.refresh_suggestion();
                 }
-                Key::Char('!') => {
+                Key::Char(c) if c == bindings.key("selection_override") => {
                     if self.protect {
                         self.ask(Confirm::Override);
                     } else {
@@ -486,7 +510,7 @@ impl App {
                     self.refresh_suggestion();
                 }
                 Key::Enter if page == Page::Rules || pos == 9 => self.apply()?,
-                Key::Char('a') => self.apply()?,
+                Key::Char(c) if c == bindings.key("selection_apply") => self.apply()?,
                 Key::Enter if pos < 5 => self.edit(
                     Field::Criterion(pos),
                     self.config.current.custom.values[pos].clone(),
@@ -515,7 +539,9 @@ impl App {
             Page::Transfer => {
                 let t = &mut self.transfer;
                 match (k, pos) {
-                    (Key::Char('b'), _) => self.browse(Field::Destination, ".".into()),
+                    (Key::Char(c), _) if c == bindings.key("transfer_browse") => {
+                        self.browse(Field::Destination, ".".into())
+                    }
                     (_, 0) if enter => {
                         let value = t
                             .dest
@@ -553,7 +579,36 @@ impl App {
                     .context("No matching command")?
                     .0;
                 self.back();
-                self.command(cmd)?;
+                match cmd {
+                    Command::Workspace(id) => self.command(id)?,
+                    Command::Preset(i) => {
+                        self.command("select")?;
+                        self.panels.last_mut().unwrap().pos = i;
+                        self.refresh_suggestion();
+                    }
+                    Command::Custom => {
+                        self.command("select")?;
+                        self.open(Page::Custom);
+                        self.refresh_suggestion();
+                    }
+                    Command::Operation(id) => {
+                        ensure!(
+                            self.job.is_none() && !self.waiting(),
+                            "Wait for the current job"
+                        );
+                        ensure!(!self.table.selection.marked.is_empty(), "Mark files first");
+                        match id {
+                            "move" | "copy" => {
+                                self.transfer.copy = id == "copy";
+                                self.open(Page::Transfer);
+                            }
+                            "hardlink" => self.plan(Action::Hardlink)?,
+                            "symlink" => self.plan(Action::Symlink)?,
+                            "delete" => self.plan(Action::Delete)?,
+                            _ => unreachable!(),
+                        }
+                    }
+                }
             }
             _ => (),
         }
@@ -621,11 +676,7 @@ impl App {
                     !self.config.current.include.is_empty(),
                     "Add an included directory first"
                 );
-                if self.table.selection.marked.is_empty() {
-                    self.scan();
-                } else {
-                    self.ask(Confirm::Scan);
-                }
+                self.prepare_scan(false);
             }
             "settings" => self.open(Page::Settings),
             "filter" => self.edit(Field::Filter, self.table.query.filter.clone()),

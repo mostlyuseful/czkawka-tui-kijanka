@@ -26,11 +26,11 @@ Kijanka runs in the foreground. Start it inside `tmux` or `screen` on the host i
 ## A first scan
 
 1. In setup (`c`), highlight an include, reference or exclude row. Press **Enter** to type a path (Tab completes) or **b** to browse. In the browser, Enter enters a directory and Space chooses it. On an existing root use **r** to change its role or **d** to remove it from the list. Exclusion wins over reference, which wins over inclusion. When references are set, only groups with both a reference and an ordinary candidate appear. Never remove a reference to work around an access error.
-2. Review scan options. Sizes accept bytes or binary units such as `10K` and `1.5G`; extensions and path exclusion patterns are comma-separated, e.g. `jpg,png` and `*/build/*,*/.git/*`. Use **s** to scan, **x** to cancel and **w** to inspect warnings. Changing scan inputs requires rescanning before cleanup. `--scan` never starts a cleanup.
+2. Review scan options. Sizes accept bytes or binary units such as `10K` and `1.5G`; extensions and path exclusion patterns are comma-separated, e.g. `jpg,png` and `*/build/*,*/.git/*`. Press **s** to review resolved roots and overlaps. Use the arrows to scroll, **Enter** to start, or **Esc** to go back. **x** cancels a scan and **w** shows effective roots, timings and warnings. Changing scan inputs requires rescanning before cleanup. `--scan` starts automatically after preflight; it never starts a cleanup.
 3. Navigate with arrows or **hjkl**, **Tab** / **Shift-Tab** between panes, **Enter** to fold, **[** / **]** between groups. **g** cycles group ordering, **t** sorts members. **i** shows details, **u** reveals aliases, **f** expands the table. Use left/right to scroll wide reports and paths. **?** lists bindings; **:** searches commands; **Esc** backs out; **q** quits.
 4. **Space** marks an individual path. **a** opens selection presets; **g** in the menu switches between all matching groups and the current group. In Custom, Enter edits, Space toggles a field, and **a** applies the preview. Text wildcards match the entire field, regexes can match substrings. Size uses 1 KB = 1024 bytes; dates use the host's local time. Keep-one is on by default. `!` requests a temporary override, never for reference paths.
 5. **/** filters full paths. Filtering preserves marks. Bulk edits affect matching paths even in collapsed groups. **Operations include hidden marks.** Inspect the count and hidden path list. **K** on an unmarked member changes its group's keeper.
-6. **d** reviews trash; **o** lists all operations, including permanent delete, move/copy and link replacement. Set the destination, toggle options and choose Review for a transfer. Nothing runs until uppercase **Y** on the plan. Removing all originals needs a second, distinct **A** confirmation. Esc cancels. Review per-file outcomes and rescan after a batch.
+6. **d** reviews trash; **o** lists all operations, including permanent delete, move/copy and link replacement. Set the destination, toggle options and choose Review for a transfer. Nothing runs until uppercase **Y** on the plan. Removing all originals needs a second, distinct **A** confirmation. Esc cancels. Review per-file outcomes and press **Esc** to continue with the remaining groups. Successful items are unmarked; skipped or unstarted marks stay in valid groups. Groups with uncertain results are removed from the view and flagged for rescan. Rescan to discover new paths, including transfer destinations.
 
 **Size inputs:** In scan setup and `--sample-bytes`, use plain bytes or a case-insensitive suffix: `B`, `K`, `M`, `G`, `T` or `P`. Each step is 1024×, so `10K`, `10KB` and `10KiB` all mean 10,240 bytes. Fractions must resolve to whole bytes (`1.5G` works, `0.1B` does not). Profiles still store integer bytes.
 
@@ -55,11 +55,17 @@ The existing cache toggle and minimum file size apply. `sample-v1.blake3` is sep
 
 ## Previews and settings
 
+See the [terminal compatibility matrix and upstream baseline](docs/compatibility.md) for tested combinations and limitations.
+
 **p** toggles the preview pane and **P** expands it. Kijanka scales images on the host before sending inline data. Automatic detection is bounded; use `--protocol kitty`, `sixel`, `iterm2`, `blocks` or `text` to bypass probing. Use `text` on very slow links. Multiplexers can block graphics passthrough; Kijanka does not modify their settings. The thumbnail worker handles JPEG, PNG, GIF, WebP, BMP and TIFF, subject to resource limits (32 MiB input, 24 megapixels and decoder limits). Unsupported files still show metadata.
 
 **r** opens profiles. Use **n** to save as, Enter to load, **s** to overwrite, **r** to rename and **d** to delete. Normal exit restores your working setup on next launch, not marked files. CLI path lists replace just the supplied roles and don't overwrite saved paths unless explicitly saved. Paths are relative to the invocation directory; persisted roots require UTF-8. To fix invalid TOML, edit `$XDG_CONFIG_HOME/kijanka/config.toml` (default `~/.config/kijanka/config.toml`) and restart. Without `--scan` or a requested profile, invalid settings open read-only recovery with defaults.
 
-The generated TOML includes global `protocol`, `strict`, `[last]`, `[profiles.NAME]` and `[bindings]`. To rebind, edit the existing `[bindings]` table, e.g. `scan = "S"` and `mark = "m"`. Keys are single characters; conflicts and reserved `hjkl` are rejected. The command IDs are listed in `src/config.rs`. Core's hash and prehash caches live under `$XDG_CACHE_HOME/kijanka` (default `~/.cache/kijanka`); unsafe cache paths disable caching. Turn off the cache and rescan if the displayed groups look outdated.
+The generated TOML includes global `protocol`, `strict`, `[last]`, `[profiles.NAME]` and `[bindings]`. To rebind, edit the existing `[bindings]` table, e.g. `scan = "S"` and `mark = "m"`. Panel shortcuts use the same table: for example, `setup_scan = "S"`, `profile_new = "N"`, `selection_apply = "A"` and `transfer_browse = "B"`. Keys can be reused across panels. Conflicting bindings in one panel and reserved `hjkl` navigation keys are rejected. Enter, Escape, panel navigation and confirmation keys stay fixed. See `COMMANDS` and `PANEL_KEYS` in `src/config.rs`.
+
+Press **?** in setup, profiles, selection or transfer to list local shortcuts. From the workspace, **:** can open a rule preview (e.g. `keep newest`, `select all`, `custom`) or operation (e.g. `copy`, `hardlink`, `delete`) directly. Review and confirmation still apply.
+
+Core's hash and prehash caches live under `$XDG_CACHE_HOME/kijanka` (default `~/.cache/kijanka`); unsafe cache paths disable caching. Turn off the cache and rescan if the displayed groups look outdated.
 
 ## Cleanup safety and recovery
 
@@ -73,7 +79,7 @@ The generated TOML includes global `protocol`, `strict`, `[last]`, `[profiles.NA
 
 ```sh
 mise run check           # formatting, Clippy, unit and integration tests
-mise run test-ssh        # optional: unprivileged Linux, OpenSSH client/server and tmux
+mise run test-ssh        # optional: unprivileged Linux, OpenSSH client/server, tmux and inotify-tools
 ```
 
-The SSH smoke test runs the compiled binary over an isolated OpenSSH PTY using disposable keys and a pipe, with no listening port. It checks filtering, hidden marks, resizing, trash, protected files and a separate interrupted scan. It expects a checkout path without spaces. The Rust suite includes real Core and filesystem fixtures, rendering tests, injected disk-full failure and a synthetic 30,000-row workspace. Native graphics rendering depends on the client and multiplexer; encoder tests alone don't verify a specific terminal.
+The SSH smoke test runs the compiled binary over an isolated OpenSSH PTY using disposable keys and a pipe, with no listening port. It checks preflight, profiles, shortcuts, custom selection, two consecutive cleanup batches, resizing, protected files, an interrupted scan and a lost SSH client. A separate local PTY test interrupts a staged copy and checks that no file was published and no next copy started. It expects a checkout path without spaces. The Rust suite includes real Core and filesystem fixtures, rendering tests, injected disk-full failure and a synthetic 30,000-row workspace. Native graphics rendering depends on the client and multiplexer; encoder tests alone don't verify a specific terminal.

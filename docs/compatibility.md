@@ -1,0 +1,24 @@
+# Terminal preview compatibility
+
+These Linux observations used a real OpenSSH PTY over local pipes, not a remote network. The fixture was a 320×240 orange-to-magenta PNG. The table records what was visible, not just the protocol named in the preview pane.
+
+| Client → host | `--protocol` | Observed preview | Local capture |
+| --- | --- | --- | --- |
+| kitty 0.50.0 → SSH | `auto` | Gradient displayed via Kitty; another run selected half-blocks and also displayed the gradient. | `auto2-late.png`, `auto1.png` |
+| kitty 0.50.0 → SSH | `kitty` | Gradient displayed. | `kitty1-late.png` |
+| xterm (VT340, Sixel scrolling enabled) → SSH | `sixel` | Gradient displayed. | `sixel-small.png` |
+| Konsole → SSH | `iterm2` | Gradient displayed using the iTerm2 protocol. | `iterm-small.png` |
+| kitty → SSH → tmux (empty config) | `auto` | Gradient displayed as Unicode half-blocks, not native graphics passthrough. | `tmux-small.png` |
+
+The first kitty capture showed only metadata. In repeat tests under Xvfb, both auto-detected and forced Kitty were blank at 2.4 seconds after terminal launch and visible by 5.4 seconds without further input. Allow time for the first image; use `--protocol blocks` for a lower-bandwidth fallback. Local evidence (not distributed): `.tmp/preview-check.HZtYJkvJ/` and `.tmp/preview-check.ksiDCN49/` for the kitty retests; `.tmp/ssh.hQ6MMGUi/` for the earlier xterm, Konsole and tmux checks.
+
+For metadata without graphics or probing, use `--protocol text`. The separate [SSH smoke test](../tests/ssh.sh) runs the SSH client inside tmux and checks the text workflow, not image display. The captures do not verify a text-only terminal, native iTerm2 on macOS, automatic Sixel or iTerm2 selection, forced graphics through tmux, `screen`, or other unlisted combinations.
+
+## Upstream behavior baseline
+
+For [Implementation boundaries](spec.md#implementation-boundaries), use `qarmin/czkawka` commit `f9be31f586f9473a91b9fe3785b7ba76ddaecf44`. This is `git.sha1` in the installed `czkawka_core-12.0.2/.cargo_vcs_info.json` (`path_in_vcs`: `czkawka_core`), matching the crate version in `Cargo.lock`.
+
+- Core: [duplicate scanner](https://github.com/qarmin/czkawka/blob/f9be31f586f9473a91b9fe3785b7ba76ddaecf44/czkawka_core/src/tools/duplicate/core.rs) and [progress data](https://github.com/qarmin/czkawka/blob/f9be31f586f9473a91b9fe3785b7ba76ddaecf44/czkawka_core/src/common/progress_data.rs).
+- Krokiet: [move dialog](https://github.com/qarmin/czkawka/blob/f9be31f586f9473a91b9fe3785b7ba76ddaecf44/krokiet/ui/popups/popup_move_folders.slint) and [move implementation](https://github.com/qarmin/czkawka/blob/f9be31f586f9473a91b9fe3785b7ba76ddaecf44/krokiet/src/file_actions/connect_move.rs).
+
+The installed crate contains the Core sources. The pinned Krokiet dialog and implementation were checked directly: they expose independent copy, preserve-structure and rename-on-conflict options and pass them to the item processor. Kijanka's no-clobber and verification rules take precedence. This baseline does not establish which revision earlier work consulted.
