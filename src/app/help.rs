@@ -1,0 +1,63 @@
+use super::*;
+impl App {
+    pub fn setting_help(&self) -> (&'static str, String) {
+        let pos = self.pos();
+        let count = self.roots().count();
+        if pos < 3 + count {
+            let r = if pos < 3 { pos } else { self.root().unwrap().0 };
+            return (
+                ROLES[r],
+                [
+                    "Search this directory for copies. Enter edits the path; b browses.",
+                    "Protect originals. Only show copies matching a reference file.",
+                    "Skip this entire subtree, even inside a reference directory.",
+                ][r]
+                    .into(),
+            );
+        }
+        let i = pos - 3 - count;
+        let texts = [
+            "Search subdirectories too. Default: On.",
+            "Skip other filesystems such as mounted archives. Default: Off.",
+            "Skip smaller files. Default: 1 byte. Example: 10K = 10240 bytes.",
+            "Skip larger files. Example: 1.5G = 1536 MiB.",
+            "Full content digest. Default: BLAKE3. Sampling always uses BLAKE3.",
+            "Only include listed types, e.g. jpg,png. Empty allows all.",
+            "Skip listed types, e.g. tmp,log. Default: none.",
+            "Skip matching paths. Example: */build/*",
+            "",
+            "Reuse unchanged hashes across scans. Default: On.",
+            "Cache preliminary hashes for full scans. Default: On.",
+            "Cache hashes for files at least this large. Default: 256K.",
+            "Cache preliminary hashes for files at least this large. Default: 256K.",
+            "Prefer keeping files here with the preferred directory selection rule.",
+            "Rehash retained originals for every operation. Requires full scans. Default: Off.",
+            "Compare sampled blocks only. Differences elsewhere can be missed. Default: Off.",
+            "Random interior blocks plus both ends. Default: 16.",
+            "Bytes per sample, from 1B to 64M. Default: 1M.",
+            "Choose terminal graphics. Default: auto. Use text to disable graphics.",
+            "Find duplicates without modifying files.",
+        ];
+        let title = match i {
+            18 => "Preview",
+            19 => "Start scan",
+            _ => OPTIONS[i],
+        };
+        (
+            title,
+            if i == 8 {
+                format!(
+                    "Show all hardlink paths. They share storage and are not independent copies. Default: Off. Results shortcut: {}",
+                    self.config.settings.key("aliases")
+                )
+            } else if matches!(i, 2 | 3 | 11 | 12 | 17) {
+                format!(
+                    "{}\nBinary units: B, K, M, G, T, P (K = KB = KiB).",
+                    texts[i]
+                )
+            } else {
+                texts[i].into()
+            },
+        )
+    }
+}

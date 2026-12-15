@@ -26,11 +26,32 @@ Kijanka runs in the foreground. Start it inside `tmux` or `screen` on the host i
 ## A first scan
 
 1. In setup (`c`), highlight an include, reference or exclude row. Press **Enter** to type a path (Tab completes) or **b** to browse. In the browser, Enter enters a directory and Space chooses it. On an existing root use **r** to change its role or **d** to remove it from the list. Exclusion wins over reference, which wins over inclusion. When references are set, only groups with both a reference and an ordinary candidate appear. Never remove a reference to work around an access error.
-2. Review scan options. Sizes are bytes; extensions and path exclusion patterns are comma-separated, e.g. `jpg,png` and `*/build/*,*/.git/*`. Use **s** to scan, **x** to cancel and **w** to inspect warnings. Changing scan inputs requires rescanning before cleanup. `--scan` never starts a cleanup.
+2. Review scan options. Sizes accept bytes or binary units such as `10K` and `1.5G`; extensions and path exclusion patterns are comma-separated, e.g. `jpg,png` and `*/build/*,*/.git/*`. Use **s** to scan, **x** to cancel and **w** to inspect warnings. Changing scan inputs requires rescanning before cleanup. `--scan` never starts a cleanup.
 3. Navigate with arrows or **hjkl**, **Tab** / **Shift-Tab** between panes, **Enter** to fold, **[** / **]** between groups. **g** cycles group ordering, **t** sorts members. **i** shows details, **u** reveals aliases, **f** expands the table. Use left/right to scroll wide reports and paths. **?** lists bindings; **:** searches commands; **Esc** backs out; **q** quits.
 4. **Space** marks an individual path. **a** opens selection presets; **g** in the menu switches between all matching groups and the current group. In Custom, Enter edits, Space toggles a field, and **a** applies the preview. Text wildcards match the entire field, regexes can match substrings. Size uses 1 KB = 1024 bytes; dates use the host's local time. Keep-one is on by default. `!` requests a temporary override, never for reference paths.
 5. **/** filters full paths. Filtering preserves marks. Bulk edits affect matching paths even in collapsed groups. **Operations include hidden marks.** Inspect the count and hidden path list. **K** on an unmarked member changes its group's keeper.
 6. **d** reviews trash; **o** lists all operations, including permanent delete, move/copy and link replacement. Set the destination, toggle options and choose Review for a transfer. Nothing runs until uppercase **Y** on the plan. Removing all originals needs a second, distinct **A** confirmation. Esc cancels. Review per-file outcomes and rescan after a batch.
+
+**Size inputs:** In scan setup and `--sample-bytes`, use plain bytes or a case-insensitive suffix: `B`, `K`, `M`, `G`, `T` or `P`. Each step is 1024×, so `10K`, `10KB` and `10KiB` all mean 10,240 bytes. Fractions must resolve to whole bytes (`1.5G` works, `0.1B` does not). Profiles still store integer bytes.
+
+After a scan, press **w** for timings: Core, metadata validation, group ordering, optional sampling, table construction and total elapsed time. Individual Core stage times marked with ~ are estimates based on progress notifications. Metadata checks use at most four workers and show a count and ETA. Like file operations, these checks require Linux `openat2` and reject symlinks in any path component.
+
+## Optional probabilistic search
+
+For large files **only where a missed difference is acceptable**, use a dedicated profile. In setup (`c`), enable **Probabilistic search** and set **Interior blocks N** and **Bytes per block M**. Save via Profiles (`r`). Or use a session override:
+
+```sh
+kijanka --scan --sampled /mnt/video
+kijanka --scan --sampled --sample-blocks 16 --sample-bytes 1M /mnt/video
+```
+
+Full hashing is the default. Older profiles keep it. New CLI directory lists without a named profile start in full mode unless you pass `--sampled`. As with other options, a saved profile or a restored working setup can already have sampling enabled. Check the **SAMPLED** header. Strict validation requires a full-hash scan; it cannot be combined with sampled verification.
+
+Core finds equal-sized candidates. Kijanka reads the first and last M bytes and one M-byte block in each of N evenly spaced interior sections. A deterministic BLAKE3 random stream seeded by file size and a fixed constant picks the positions. The defaults read at most 18 MiB per file; files at or below that size are read in full. N ranges from 1 to 4096 and M from 1 byte to 64 MiB. Matching size and BLAKE3 sample digest count as a probable duplicate, **not proof of identical files**. Repeating a scan or action check uses exactly the same positions and cannot catch edits outside those blocks.
+
+Every sampled plan requires **Y**, then **R** to accept this risk. The separate **A** safeguard for removing every original still applies. Selected and retained files are resampled without cache; copied data is independently verified in full against the actual source stream. Use a fresh full-hash scan when in doubt.
+
+The existing cache toggle and minimum file size apply. `sample-v1.blake3` is separate from Core caches: each record contains a 32-byte validity key and a 32-byte BLAKE3 digest. The key covers native path, identity, size, link count, nanosecond mtime/ctime, algorithm, seed, version, N and M. No sample bytes are stored. The cache rolls over at one million entries and includes a 32-byte checksum.
 
 ## Previews and settings
 
@@ -42,7 +63,7 @@ The generated TOML includes global `protocol`, `strict`, `[last]`, `[profiles.NA
 
 ## Cleanup safety and recovery
 
-- Kijanka validates the originals and selected files. Core's cached timestamps have whole-second resolution, so cleanup freshly verifies each involved inode at least once per group. Within the batch, unchanged checked stamps can be reused. `--strict` repeats hashing for every item, including retained files. CRC32 and XXH3 matches also need BLAKE3 agreement. This costs additional I/O; cache hits alone never authorize removal.
+- In full-hash mode Kijanka validates the originals and selected files. Core's cached timestamps have whole-second resolution, so cleanup freshly verifies each involved inode at least once per group. Within the batch, unchanged checked stamps can be reused. `--strict` repeats hashing for every item, including retained files. CRC32 and XXH3 matches also need BLAKE3 agreement. This costs additional I/O; cache hits alone never authorize removal.
 - Trash uses Freedesktop `Trash/files` and `Trash/info` or volume-local `.Trash/<uid>` / `.Trash-<uid>` with a same-mount, no-overwrite rename. It **does not** fall back to permanent deletion. Restore via a compatible trash tool. Trash and same-mount moves don't immediately free disk space. Savings estimates account for known link counts, not shared extents, compression or snapshots.
 - Preserving folders maps `/a/b/f` to `DEST/a/b/f`; flattening produces `DEST/f`. Conflicts are skipped or numbered, never overwritten. Cross-mount moves verify a staged copy before removing the source. Copies retain ordinary permission bits, not a backup of ownership, ACLs or extended attributes.
 - Hardlinks share subsequent content and metadata changes **even when the keeper is a reference**. Symlinks use absolute targets and can break if the keeper moves. No silent substitution. Changes are not a transaction across the entire batch. Avoid concurrent writers; metadata checks cannot close every race with another process.

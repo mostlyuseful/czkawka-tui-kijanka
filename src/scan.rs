@@ -1,5 +1,6 @@
-//! Adapter for czkawka_core 12.0.2. Only Core traverses and hashes files.
+//! Core always traverses. Sampling uses its size candidates, never the full-hash pipeline.
 use crate::model::{Group, Member, Profile, Results, Stamp, bytes, clean, show};
+use crate::sampling::Cache;
 use anyhow::{Context, Result, bail, ensure};
 use crossbeam_channel::{Sender, unbounded};
 use czkawka_core::{
@@ -13,6 +14,11 @@ use czkawka_core::{
     tools::duplicate::{
         DuplicateEntry, DuplicateFinder, DuplicateFinderParameters, core::get_duplicate_cache_file,
     },
+};
+use rayon::prelude::*;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
 };
 use std::{
     fs, io,
@@ -90,6 +96,9 @@ fn cache_dir(profile: &Profile, protected: &[PathBuf]) -> Result<PathBuf> {
         (m.dev(), m.ino()) == *identity,
         "cache directory was replaced"
     );
+    if profile.sampled {
+        return Ok(dir.clone());
+    }
     // Core opens these with truncate and follows symlinks. Never let a
     // pre-existing link redirect writes into scanned or protected data.
     let mut names = vec!["cleaning_timestamps.json".to_string()];
@@ -116,10 +125,14 @@ fn cache_dir(profile: &Profile, protected: &[PathBuf]) -> Result<PathBuf> {
     Ok(dir.clone())
 }
 
-fn prepare(
-    p: &Profile,
-    result: &mut Results,
-) -> Result<(DuplicateFinder, Vec<PathBuf>, Vec<PathBuf>)> {
+struct Prepared {
+    core: DuplicateFinder,
+    included: Vec<PathBuf>,
+    excluded: Vec<PathBuf>,
+    sample_cache: Option<PathBuf>,
+}
+fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
+    p.sample.validate()?;
     ensure!(
         p.min >= 1 && p.min <= p.max,
         "Core requires 1 ≤ minimum size ≤ maximum size"
@@ -168,6 +181,7 @@ fn prepare(
     normalize(&mut included, p.recursive && !p.one_fs);
     normalize(&mut refs, true);
     result.references = refs;
+    let mut sample_cache = None;
     let cache = p.cache
         && match cache_dir(p, &result.references) {
             Ok(dir) => {
@@ -175,8 +189,11 @@ fn prepare(
                     !included.iter().any(|r| r.starts_with(&dir)),
                     "Disable cache to scan the cache directory"
                 );
+                if p.sampled {
+                    sample_cache = Some(dir.clone());
+                }
                 excluded.push(dir);
-                true
+                !p.sampled
             }
             Err(e) => {
                 result.warnings.push(clean(&format!(
@@ -186,7 +203,11 @@ fn prepare(
             }
         };
     let mut core = DuplicateFinder::new(DuplicateFinderParameters::new(
-        CheckingMethod::Hash,
+        if p.sampled {
+            CheckingMethod::Size
+        } else {
+            CheckingMethod::Hash
+        },
         p.algorithm.into(),
         cache && p.prehash,
         p.cache_min,
@@ -212,7 +233,12 @@ fn prepare(
         "{}",
         clean(&messages.warnings.join("; "))
     );
-    Ok((core, included, excluded))
+    Ok(Prepared {
+        core,
+        included,
+        excluded,
+        sample_cache,
+    })
 }
 
 fn status(data: ProgressData) -> String {
@@ -248,11 +274,27 @@ fn status(data: ProgressData) -> String {
 }
 
 fn member(entry: &DuplicateEntry, refs: &[PathBuf]) -> Result<Member> {
-    let stamp = Stamp::read(&entry.path)?;
+    // Resolve every component once, in the kernel. O_PATH never reads content.
+    // NO_SYMLINKS alone would still allow /root/../x.
+    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
     ensure!(
-        entry.path.canonicalize()? == entry.path,
-        "path redirected during scan"
+        entry.path.is_absolute()
+            && !entry
+                .path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir),
+        "unexpected candidate path"
     );
+    let file = fs::File::from(openat2(
+        CWD,
+        &entry.path,
+        OFlags::PATH,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?);
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "not a regular file");
+    let stamp = Stamp::from_meta(&meta);
     ensure!(
         stamp.size == entry.size && stamp.mtime.0.max(0) as u64 == entry.modified_date,
         "changed during scan"
@@ -264,28 +306,76 @@ fn member(entry: &DuplicateEntry, refs: &[PathBuf]) -> Result<Member> {
     })
 }
 
+fn eligible(files: &[Member], refs: &[PathBuf]) -> bool {
+    files.len() >= 2
+        && files.iter().any(|f| f.stamp.id != files[0].stamp.id)
+        && (refs.is_empty()
+            || (files.iter().any(|f| f.reference) && files.iter().any(|f| !f.reference)))
+}
+
 pub fn run(profile: &Profile, stop: Arc<AtomicBool>, progress: Sender<String>) -> Result<Results> {
+    let started = Instant::now();
     let cancelled = || stop.load(Ordering::Relaxed);
     ensure!(!cancelled(), "Scan cancelled");
     let mut result = Results {
-        algorithm: profile.algorithm,
+        algorithm: if profile.sampled {
+            crate::model::Algorithm::Blake3
+        } else {
+            profile.algorithm
+        },
+        sampling: profile.sampled.then_some(profile.sample),
         ..Results::default()
     };
     let _ = progress.try_send("[...] Checking directories".into());
-    let (mut core, included, excluded) = prepare(profile, &mut result)?;
+    let Prepared {
+        mut core,
+        included,
+        excluded,
+        sample_cache,
+    } = prepare(profile, &mut result)?;
     ensure!(!cancelled(), "Scan cancelled");
-    // Core expects a live receiver until all stage threads have joined.
-    // A slow or disconnected UI must not stall hashing or cancellation.
-    thread::scope(|scope| {
-        let (tx, rx) = unbounded();
+    let core_start = Instant::now();
+    result
+        .timings
+        .push(format!("Setup: {:.2?}", core_start - started));
+    // Keep draining Core messages until the search worker has stopped. Stage
+    // boundaries are estimates from notifications; total wall time is exact.
+    let stages = thread::scope(|scope| {
+        let (tx, rx) = unbounded::<ProgressData>();
         let ui = &progress;
-        scope.spawn(move || {
+        let observer = scope.spawn(move || {
+            let mut timings = vec![];
+            let mut phase = None;
+            let mut since = core_start;
             for data in rx {
+                let name = match data.stage {
+                    ToolStage::CollectingFiles(_) => "Traversal",
+                    ToolStage::Duplicate(DuplicateStage::HidingHardLinks) => "Size grouping",
+                    ToolStage::Duplicate(DuplicateStage::PreHashing) => "Prehash",
+                    ToolStage::Duplicate(DuplicateStage::FullHashing) => "Full hash",
+                    _ => "Other / cache",
+                };
+                if phase != Some(name)
+                    && let Some(old) = phase.replace(name)
+                {
+                    timings.push(format!("  {old} ~{:.2?}", since.elapsed()));
+                    since = Instant::now();
+                }
                 let _ = ui.try_send(status(data));
             }
+            if let Some(old) = phase {
+                timings.push(format!("  {old} ~{:.2?}", since.elapsed()));
+            }
+            timings
         });
         core.search(&stop, Some(&tx));
+        drop(tx);
+        observer.join().unwrap()
     });
+    result
+        .timings
+        .push(format!("Core scan: {:.2?}", core_start.elapsed()));
+    result.timings.extend(stages);
     ensure!(!cancelled() && !core.get_stopped_search(), "Scan cancelled");
     let messages = core.get_text_messages();
     if let Some(reason) = &messages.critical {
@@ -305,36 +395,188 @@ pub fn run(profile: &Profile, stop: Arc<AtomicBool>, progress: Sender<String>) -
     // Core's hash_reference_folders partitions by path, drops groups without
     // both roles, then discards *all but one* reference. Apply that predicate
     // to the unprojected Core groups instead, retaining every protected alias.
-    let _ = progress.try_send("[...] Checking scan evidence".into());
-    for entries in core.get_files_sorted_by_hash().values().flatten() {
-        let mut files = Vec::with_capacity(entries.len());
-        for entry in entries {
-            ensure!(!cancelled(), "Scan cancelled");
-            ensure!(
-                under(&entry.path, &included) && !under(&entry.path, &excluded),
-                "Unexpected Core path: {}",
-                show(&entry.path)
-            );
-            match member(entry, &result.references) {
-                Ok(file) => files.push(file),
+    let candidates: Vec<_> = if profile.sampled {
+        core.get_files_sorted_by_size().values().collect()
+    } else {
+        core.get_files_sorted_by_hash().values().flatten().collect()
+    };
+    let total: usize = candidates.iter().map(|g| g.len()).sum();
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4)
+        .min(total.max(1));
+    let _ = progress.try_send(format!("Metadata 0/{total} · {workers} workers · ETA …"));
+    let checks = Instant::now();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .build()?;
+    let mut checked = 0;
+    let mut update = Instant::now();
+    let mut groups = Vec::new();
+    let mut files = Vec::new();
+    // Bound temporary memory even for a single huge size bucket. Indexed
+    // collection preserves Core order across groups, workers and chunks.
+    let mut stream = candidates.into_iter().flat_map(|group| {
+        group
+            .iter()
+            .enumerate()
+            .map(move |(i, f)| (f, i + 1 == group.len()))
+    });
+    let mut batch = Vec::with_capacity(512);
+    while checked < total {
+        ensure!(!cancelled(), "Scan cancelled");
+        batch.clear();
+        batch.extend(stream.by_ref().take(512));
+        let outcomes = pool.install(|| {
+            batch
+                .par_iter()
+                .map(|&(entry, _)| {
+                    ensure!(!cancelled(), "Scan cancelled");
+                    ensure!(
+                        under(&entry.path, &included) && !under(&entry.path, &excluded),
+                        "Unexpected Core path: {}",
+                        show(&entry.path)
+                    );
+                    Ok(member(entry, &result.references))
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        for (&(entry, end), outcome) in batch.iter().zip(outcomes) {
+            match outcome {
+                Ok(f) => files.push(f),
                 Err(e) => result
                     .warnings
-                    .push(format!("Skipped {}: {e}", show(&entry.path))),
+                    .push(clean(&format!("Skipped {}: {e}", show(&entry.path)))),
+            }
+            if end {
+                if eligible(&files, &result.references) {
+                    groups.push((entry.hash.clone(), std::mem::take(&mut files)));
+                } else {
+                    files.clear();
+                }
             }
         }
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-        files.dedup_by(|a, b| a.path == b.path);
-        if files.len() >= 2
-            && files.iter().any(|f| f.stamp.id != files[0].stamp.id)
-            && (result.references.is_empty()
-                || (files.iter().any(|f| f.reference) && files.iter().any(|f| !f.reference)))
-        {
-            result.groups.push(Group {
-                hash: entries[0].hash.clone(),
-                files,
-            });
+        checked += batch.len();
+        if checked == total || update.elapsed() >= Duration::from_millis(100) {
+            let eta = (checks.elapsed().as_secs_f64() * (total - checked) as f64 / checked as f64)
+                .ceil() as u64;
+            let _ = progress.try_send(format!(
+                "Metadata {checked}/{total} · {workers} workers · ETA {eta}s"
+            ));
+            update = Instant::now();
         }
+    }
+    drop(pool);
+    result.timings.push(format!(
+        "Metadata: {:.2?} · {checked} paths · {workers} workers",
+        checks.elapsed()
+    ));
+    let sorting = Instant::now();
+    let _ = progress.try_send(format!("Sorting {} candidate groups", groups.len()));
+    for (_, files) in &mut groups {
+        ensure!(!cancelled(), "Scan cancelled");
+        // Compare native bytes, not repeatedly parsed path components.
+        files.sort_unstable_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
+        files.dedup_by(|a, b| a.path == b.path);
+    }
+    groups.retain(|(_, files)| eligible(files, &result.references));
+    result
+        .timings
+        .push(format!("Group ordering: {:.2?}", sorting.elapsed()));
+    let sampling = Instant::now();
+    if profile.sampled {
+        let _ = progress.try_send("Loading sample cache".into());
+    }
+    let mut cache = Cache::open(sample_cache, &mut result.warnings, &stop);
+    let mut processed = 0;
+    let mut last_update = Instant::now();
+    let total: usize = groups.iter().map(|(_, files)| files.len()).sum();
+    for (hash, files) in groups {
+        ensure!(!cancelled(), "Scan cancelled");
+        if let Some(sample) = result.sampling {
+            let mut buckets = BTreeMap::<[u8; 32], Vec<Member>>::new();
+            for f in files {
+                ensure!(!cancelled(), "Scan cancelled");
+                processed += 1;
+                if processed == 1 || last_update.elapsed() >= Duration::from_millis(100) {
+                    let _ = progress.try_send(format!(
+                        "Sampling {processed}/{total} · {} read · {} cached",
+                        bytes(cache.read),
+                        cache.hits
+                    ));
+                    last_update = Instant::now();
+                }
+                match cache.fingerprint(&f, sample, profile.cache_min, &stop) {
+                    Ok(hash) => buckets.entry(hash).or_default().push(f),
+                    Err(e) => result
+                        .warnings
+                        .push(clean(&format!("Skipped {}: {e:#}", show(&f.path)))),
+                }
+            }
+            for (hash, files) in buckets {
+                if eligible(&files, &result.references) {
+                    result.groups.push(Group {
+                        hash: blake3::Hash::from_bytes(hash).to_hex().to_string(),
+                        files,
+                    });
+                }
+            }
+        } else {
+            result.groups.push(Group { hash, files });
+        }
+    }
+    if profile.sampled {
+        ensure!(!cancelled(), "Scan cancelled");
+        let _ = progress.try_send(format!(
+            "Sampled {processed} · {} read · {} cached",
+            bytes(cache.read),
+            cache.hits
+        ));
+        result.timings.push(format!(
+            "Sampling incl. cache load: {:.2?} · {} cached",
+            sampling.elapsed(),
+            cache.hits
+        ));
+        let save = Instant::now();
+        let _ = progress.try_send("Saving sample cache".into());
+        if let Err(e) = cache.save(&result.references, &stop) {
+            result
+                .warnings
+                .push(clean(&format!("Cannot save sample cache: {e:#}")));
+        }
+        result
+            .timings
+            .push(format!("Sample cache save: {:.2?}", save.elapsed()));
     }
     ensure!(!cancelled(), "Scan cancelled");
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn metadata_rejects_redirects_and_parent_components() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap();
+        fs::create_dir(base.join("real")).unwrap();
+        let path = base.join("real/file");
+        fs::write(&path, b"hello").unwrap();
+        let mut entry = DuplicateEntry {
+            modified_date: fs::metadata(&path).unwrap().mtime() as u64,
+            path: path.clone(),
+            size: 5,
+            ..Default::default()
+        };
+        assert_eq!(
+            member(&entry, &[]).unwrap().stamp,
+            Stamp::read(&path).unwrap()
+        );
+        std::os::unix::fs::symlink("real", base.join("link")).unwrap();
+        std::os::unix::fs::symlink("real/file", base.join("leaf")).unwrap();
+        for unsafe_path in ["link/file", "leaf", "real/../real/file"] {
+            entry.path = base.join(unsafe_path);
+            assert!(member(&entry, &[]).is_err());
+        }
+    }
 }

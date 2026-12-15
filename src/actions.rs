@@ -1,6 +1,6 @@
 //! Linux file operations. Plans own their evidence, not references into a mutable view.
 mod recycle;
-use crate::model::{Algorithm, Member, Results, Stamp, bytes, clean};
+use crate::model::{Algorithm, Member, Results, Sampling, Stamp, bytes, clean};
 use anyhow::{Context, Result, bail, ensure};
 use crossbeam_channel::Sender;
 use czkawka_core::tools::duplicate::{DuplicateEntry, hash_calculation};
@@ -45,11 +45,23 @@ type Stop = Arc<AtomicBool>;
 pub struct Plan {
     pub lines: Vec<String>,
     pub all_copies: bool,
+    sampling: Option<Sampling>,
+    risk_accepted: bool,
     strict: bool,
     action: Action,
     algorithm: Algorithm,
     roots: Vec<Anchor>,
     groups: Vec<Batch>,
+}
+
+impl Plan {
+    pub fn requires_sample_consent(&self) -> bool {
+        self.sampling.is_some() && !self.risk_accepted
+    }
+    /// Only call after a separate risk prompt for this frozen plan.
+    pub fn accept_sample_risk(&mut self) {
+        self.risk_accepted = true;
+    }
 }
 
 #[derive(Debug)]
@@ -327,6 +339,14 @@ pub fn plan(
     strict: bool,
 ) -> Result<Plan> {
     ensure!(!marked.is_empty(), "Mark files first");
+    if let Some(sample) = results.sampling {
+        sample.validate()?;
+        ensure!(!strict, "Strict verification requires a full-hash scan");
+        ensure!(
+            results.algorithm == Algorithm::Blake3,
+            "Unexpected sample algorithm"
+        );
+    }
     let roots = results
         .references
         .iter()
@@ -354,10 +374,22 @@ pub fn plan(
         format!(
             "{} marks (including hidden); {} {:?} checks",
             marked.len(),
-            if strict { "strict: repeat" } else { "fresh" },
+            if results.sampling.is_some() {
+                "fresh sampled"
+            } else if strict {
+                "strict: repeat"
+            } else {
+                "fresh"
+            },
             results.algorithm
         ),
     ];
+    if let Some(sample) = results.sampling {
+        lines.push(format!(
+            "{} · differences outside samples are NOT detected",
+            sample.label()
+        ));
+    }
     let mut groups = Vec::new();
     let mut seen = HashSet::new();
     let mut reserved = HashSet::new();
@@ -448,6 +480,8 @@ pub fn plan(
     Ok(Plan {
         lines: lines.into_iter().map(|line| clean(&line)).collect(),
         all_copies,
+        sampling: results.sampling,
+        risk_accepted: false,
         strict,
         action,
         algorithm: results.algorithm,
@@ -509,6 +543,7 @@ impl Checked<'_> {
 
 struct Worker {
     action: Action,
+    sampling: Option<Sampling>,
     roots: Vec<Anchor>,
     algorithm: Algorithm,
     stop: Stop,
@@ -544,12 +579,18 @@ impl Worker {
         // becomes trustworthy after the first fresh read within THIS group.
         // Strict mode also re-reads unchanged keepers for each target.
         if self.strict
+            || self.sampling.is_some()
             || self
                 .verified
                 .get(&stamp.id)
                 .is_none_or(|(s, _)| s != &stamp)
         {
-            let actual = digest(&file, self.algorithm, &self.stop)?;
+            let actual = match self.sampling {
+                Some(sample) => crate::sampling::digest(&file, &stamp, sample, &self.stop)?
+                    .to_hex()
+                    .to_string(),
+                None => digest(&file, self.algorithm, &self.stop)?,
+            };
             ensure!(
                 actual == hash,
                 "content hash mismatch; rescan without cache"
@@ -695,6 +736,9 @@ impl Worker {
         let mut staged = tempfile::Builder::new()
             .prefix(".kijanka-copy-")
             .tempfile_in(fdpath(&fd))?;
+        // A sample cannot verify a copy. Hash the bytes already passing through
+        // this loop, without a second full read of the source or its keeper.
+        let mut copied = self.sampling.map(|_| blake3::Hasher::new());
         let mut buf = vec![0; 128 * 1024];
         loop {
             running(&self.stop)?;
@@ -708,8 +752,13 @@ impl Worker {
                     io::Error::from_raw_os_error(rustix::io::Errno::NOSPC.raw_os_error()).into(),
                 );
             }
+            if let Some(h) = &mut copied {
+                h.update(&buf[..n]);
+            }
             staged.write_all(&buf[..n])?;
         }
+        let full = copied.map(|h| h.finalize().to_hex());
+        let hash = full.as_ref().map_or(hash, |h| h.as_str());
         staged
             .as_file()
             .set_permissions(fs::Permissions::from_mode(
@@ -841,7 +890,11 @@ fn replace(source: &Checked<'_>, keeper: &Checked<'_>, hard: bool, stop: &Stop) 
 }
 
 pub fn execute(plan: Plan, stop: Stop, progress: Sender<String>) -> Vec<String> {
+    if plan.requires_sample_consent() {
+        return vec!["Cancelled: sampled match risk was not accepted".into()];
+    }
     let mut worker = Worker {
+        sampling: plan.sampling,
         action: plan.action,
         algorithm: plan.algorithm,
         strict: plan.strict,

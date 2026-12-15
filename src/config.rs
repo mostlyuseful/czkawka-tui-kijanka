@@ -31,6 +31,15 @@ pub struct Cli {
     /// Override terminal graphics detection for this session
     #[arg(long,value_parser=["auto","kitty","sixel","iterm2","blocks","text"])]
     pub protocol: Option<String>,
+    /// Probabilistic BLAKE3 instead of full hashing (session override)
+    #[arg(long, conflicts_with = "strict")]
+    pub sampled: bool,
+    /// Number of interior samples per file (1..=4096)
+    #[arg(long, requires = "sampled")]
+    pub sample_blocks: Option<u32>,
+    /// Bytes per block (1 B to 64 MiB). Binary units: 512K, 1.5M, 2MiB
+    #[arg(long, requires = "sampled", value_parser = parse_sample_bytes)]
+    pub sample_bytes: Option<u32>,
     /// Always rehash every retained file for each operation
     #[arg(long)]
     pub strict: bool,
@@ -128,6 +137,9 @@ impl Settings {
             .chain([("last", &self.last)])
         {
             valid_name(name)?;
+            p.sample
+                .validate()
+                .with_context(|| format!("{name}.sample"))?;
             for path in p
                 .include
                 .iter()
@@ -152,6 +164,58 @@ impl Settings {
         }
         Ok(())
     }
+}
+
+/// Parse CLI and setup sizes within the signed integer range of TOML profiles.
+pub fn parse_bytes(input: &str) -> Result<u64> {
+    let input = input.trim();
+    let number = input.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit: u64 = match input[number.len()..].to_ascii_uppercase().as_str() {
+        "" | "B" => 1,
+        "K" | "KB" | "KIB" => 1 << 10,
+        "M" | "MB" | "MIB" => 1 << 20,
+        "G" | "GB" | "GIB" => 1 << 30,
+        "T" | "TB" | "TIB" => 1 << 40,
+        "P" | "PB" | "PIB" => 1 << 50,
+        _ => bail!("Unknown size unit. Use B, K, M, G, T or P (K = KB = KiB)"),
+    };
+    let number = number.trim_end();
+    let (whole, digits) = match number.split_once('.') {
+        Some((whole, digits)) => {
+            ensure!(
+                !digits.is_empty() && digits.bytes().all(|d| d.is_ascii_digit()),
+                "Expected decimal digits after the point, e.g. 1.5M"
+            );
+            (if whole.is_empty() { "0" } else { whole }, digits)
+        }
+        None => (number, ""),
+    };
+    let whole = whole
+        .parse::<u64>()
+        .context("Expected a size such as 1024, 10K or 1.5G")?;
+
+    // Convert right to left: each step adds one digit's worth of units and
+    // shifts the decimal point. No float rounding or unbounded powers of ten.
+    let mut fraction = 0;
+    for digit in digits.bytes().rev() {
+        let scaled = u64::from(digit - b'0') * unit + fraction;
+        ensure!(
+            scaled.is_multiple_of(10),
+            "Size must be a whole number of bytes"
+        );
+        fraction = scaled / 10;
+    }
+    whole
+        .checked_mul(unit)
+        .and_then(|n| n.checked_add(fraction))
+        .filter(|&n| n <= i64::MAX as u64)
+        .context("Size exceeds 9223372036854775807 bytes")
+}
+
+pub fn parse_sample_bytes(input: &str) -> Result<u32> {
+    parse_bytes(input)?
+        .try_into()
+        .context("Sample size exceeds 64 MiB")
 }
 
 pub fn valid_name(name: &str) -> Result<()> {
@@ -241,6 +305,25 @@ impl Config {
                 transient = true;
             }
         }
+        // Never silently carry the last dataset's sampling exception onto
+        // unrelated CLI roots. A named profile is an explicit choice.
+        if args.sampled {
+            transient = true;
+            current.sampled = true;
+            if let Some(n) = args.sample_blocks {
+                current.sample.blocks = n;
+            }
+            if let Some(m) = args.sample_bytes {
+                current.sample.block_bytes = m;
+            }
+            current.sample.validate()?;
+        } else if transient && args.profile.is_none() {
+            current.sampled = false;
+        }
+        ensure!(
+            !args.scan || !current.sampled || !(args.strict || settings.strict),
+            "Strict verification requires full hashing; disable sampling or choose a full-hash profile"
+        );
         ensure!(
             !args.scan || !current.include.is_empty(),
             "--scan requires at least one included directory"
@@ -308,6 +391,92 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn byte_sizes_are_binary_and_exact() -> Result<()> {
+        for (input, expected) in [
+            ("0", 0),
+            ("12345", 12345),
+            ("42b", 42),
+            ("10K", 10240),
+            ("10kb", 10240),
+            (" 10 kiB ", 10240),
+            ("1.5m", 3 << 19),
+            ("1G", 1 << 30),
+            ("1.5GiB", 3 << 29),
+            ("2Tb", 2 << 40),
+            (".5P", 1 << 49),
+            ("1PiB", 1 << 50),
+            ("0.0009765625K", 1),
+            ("9007199254740993B", 9007199254740993),
+            ("9223372036854775807", i64::MAX as u64),
+        ] {
+            assert_eq!(parse_bytes(input)?, expected, "{input}");
+        }
+        for input in [
+            "",
+            "B",
+            "1KIBB",
+            "3Ki",
+            "-5K",
+            "1e2",
+            "1.2.3G",
+            "1.M",
+            "0.1B",
+            "1.1K",
+            "1.00000000000000000001G",
+            "8192P",
+            "9223372036854775808",
+            "18446744073709551615M",
+            "18446744073709551616",
+        ] {
+            assert!(parse_bytes(input).is_err(), "{input}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sample_cli_is_explicit_and_bounded() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("config.toml");
+        fs::write(&path, "version=1\n[profiles.old]\ninclude=['/data']\n")?;
+        let old = Cli::parse_from(["kijanka", "--profile", "old"]);
+        assert!(!Config::open(&old, path.clone())?.current.sampled);
+        let sample = Cli::parse_from([
+            "kijanka",
+            "--profile",
+            "old",
+            "--sampled",
+            "--sample-blocks",
+            "9",
+            "--sample-bytes",
+            "12345",
+        ]);
+        let mut c = Config::open(&sample, path.clone())?;
+        assert!(c.current.sampled && c.transient);
+        assert_eq!(c.current.sample.blocks, 9);
+        assert_eq!(c.current.sample.block_bytes, 12345);
+        c.persist()?;
+        assert!(!Config::open(&old, path.clone())?.current.sampled);
+        assert!(Cli::try_parse_from(["kijanka", "--strict", "--sampled"]).is_err());
+        assert!(Cli::try_parse_from(["kijanka", "--sample-blocks", "3"]).is_err());
+        let with_size =
+            |size| Cli::try_parse_from(["kijanka", "--sampled", "--sample-bytes", size]);
+        assert_eq!(
+            Config::open(&with_size("1.5mIb")?, path.clone())?
+                .current
+                .sample
+                .block_bytes,
+            1572864
+        );
+        assert!(Config::open(&with_size("64M")?, path.clone()).is_ok());
+        for size in ["0", "65M"] {
+            assert!(Config::open(&with_size(size)?, path.clone()).is_err());
+        }
+        assert!(with_size("4G").is_err());
+        assert!(with_size("0.1B").is_err());
+        assert!(Cli::try_parse_from(["kijanka", "--sampled", "--sample-blocks", "1K"]).is_err());
+        Ok(())
+    }
     #[test]
     fn config_roundtrip() -> Result<()> {
         let d = tempfile::tempdir()?;

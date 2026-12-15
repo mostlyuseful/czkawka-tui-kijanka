@@ -1,3 +1,4 @@
+mod help;
 mod input;
 #[cfg(test)]
 mod tests;
@@ -88,6 +89,7 @@ enum Confirm {
     Delete(String),
     Overwrite(String),
     All,
+    SampleRisk,
     Override,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +112,7 @@ pub const TOOLS: [(&str, &str); 6] = [
     ("report", "Report"),
 ];
 pub const ROLES: [&str; 3] = ["Include", "Reference", "Exclude"];
-const OPTIONS: [&str; 15] = [
+const OPTIONS: [&str; 18] = [
     "Recursive",
     "One filesystem",
     "Minimum bytes",
@@ -126,6 +128,9 @@ const OPTIONS: [&str; 15] = [
     "Prehash min bytes",
     "Preferred keeper dir",
     "Strict validation",
+    "Probabilistic search",
+    "Interior blocks N",
+    "Bytes per block M",
 ];
 const CRITERIA: [&str; 5] = [
     "Full path  *backup*",
@@ -337,14 +342,17 @@ impl App {
         self.open(Page::Confirm);
     }
     pub fn confirmation_key(&self) -> char {
-        if matches!(self.confirm, Some(Confirm::All)) {
-            'A'
-        } else {
-            'Y'
+        match self.confirm {
+            Some(Confirm::All) => 'A',
+            Some(Confirm::SampleRisk) => 'R',
+            _ => 'Y',
         }
     }
     pub fn prompt(&self) -> String {
         match self.confirm.as_ref().unwrap() {
+            Confirm::SampleRisk => {
+                "Samples can miss differences. You may lose unique files.".into()
+            }
             Confirm::Scan => "Discard marked files and start a new scan?".into(),
             Confirm::Quit => "Cancel active work and quit when safe?".into(),
             Confirm::Delete(n) => format!("Delete profile {n:?}?"),
@@ -369,6 +377,10 @@ impl App {
             }
             Confirm::Scan => self.scan(),
             Confirm::All => self.execute(),
+            Confirm::SampleRisk => {
+                self.plan.as_mut().unwrap().accept_sample_risk();
+                self.confirm_last_copy();
+            }
             Confirm::Override => {
                 self.protect = false;
                 self.refresh_suggestion();
@@ -429,10 +441,18 @@ impl App {
         let p = self.config.current.clone();
         self.scanned_profile = Some(p.clone());
         self.start("Starting scan", false, move |stop, tx| {
-            Ok(Outcome::Scanned(Table::new(
-                scan::run(&p, stop, tx)?,
-                p.aliases,
-            )))
+            let start = Instant::now();
+            let data = scan::run(&p, stop.clone(), tx.clone())?;
+            let build = Instant::now();
+            let _ = tx.try_send(format!("Building table · {} groups", data.groups.len()));
+            let mut table = Table::new(data, p.aliases);
+            let elapsed = build.elapsed();
+            let rows = table.rows.len();
+            let data = Arc::get_mut(&mut table.data).expect("table not yet shared");
+            data.timings
+                .push(format!("Table: {elapsed:.2?} · {rows} rows"));
+            data.timings.push(format!("Total: {:.2?}", start.elapsed()));
+            Ok(Outcome::Scanned(table))
         });
     }
     fn plan(&mut self, action: Action) -> Result<()> {
@@ -460,6 +480,13 @@ impl App {
         });
         Ok(())
     }
+    fn confirm_last_copy(&mut self) {
+        if self.plan.as_ref().unwrap().all_copies {
+            self.ask(Confirm::All);
+        } else {
+            self.execute();
+        }
+    }
     fn execute(&mut self) {
         let plan = self.plan.take().unwrap();
         self.indexing = None;
@@ -473,7 +500,9 @@ impl App {
     fn finish(&mut self, outcome: Outcome) {
         match outcome {
             Outcome::Scanned(table) => {
-                self.report = table.data.warnings.clone();
+                self.report = table.data.timings.clone();
+                let warnings = table.data.warnings.len();
+                self.report.extend(table.data.warnings.iter().cloned());
                 self.note = if table.rows.is_empty() {
                     "No duplicates found".into()
                 } else {
@@ -487,10 +516,13 @@ impl App {
                         }
                     )
                 };
-                if !self.report.is_empty() {
-                    self.note
-                        .push_str(&format!(" · {} warnings (Report)", self.report.len()));
+                if warnings > 0 {
+                    self.note.push_str(&format!(" · {warnings} warnings"));
                 }
+                self.note.push_str(&format!(
+                    " · {} timings",
+                    self.config.settings.key("report")
+                ));
                 self.table = table;
             }
             Outcome::Executed(report) => {
@@ -769,17 +801,28 @@ impl App {
                     check(p.one_fs).into(),
                     p.min.to_string(),
                     p.max.to_string(),
-                    format!("{:?}", p.algorithm),
+                    if p.sampled {
+                        "BLAKE3 (sampled)".into()
+                    } else {
+                        format!("{:?}", p.algorithm)
+                    },
                     p.extensions.join(","),
                     p.exclude_extensions.join(","),
                     p.exclude_patterns.join(","),
                     check(p.aliases).into(),
                     check(p.cache).into(),
-                    check(p.prehash).into(),
+                    if p.sampled {
+                        "Full mode only".into()
+                    } else {
+                        check(p.prehash).into()
+                    },
                     p.cache_min.to_string(),
                     p.prehash_min.to_string(),
                     p.preferred.as_deref().map(show).unwrap_or_default(),
                     check(self.config.strict()).into(),
+                    check(p.sampled).into(),
+                    p.sample.blocks.to_string(),
+                    p.sample.block_bytes.to_string(),
                 ];
                 lines.extend(
                     OPTIONS
@@ -873,8 +916,11 @@ impl App {
                             f.stamp.links
                         ),
                         format!(
-                            "{:?} {}",
-                            self.table.data.algorithm,
+                            "{} {}",
+                            self.table.data.sampling.map_or_else(
+                                || format!("{:?}", self.table.data.algorithm),
+                                |s| s.label()
+                            ),
                             self.table.data.groups[self.table.row().unwrap().0].hash
                         ),
                         format!("Modified {}", crate::ui::time(f)),

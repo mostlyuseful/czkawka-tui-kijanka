@@ -216,13 +216,20 @@ impl App {
                         6 => p.exclude_extensions = list,
                         _ => p.exclude_patterns = list,
                     }
+                } else if matches!(i, 16 | 17) {
+                    let mut sample = p.sample;
+                    if i == 16 {
+                        sample.blocks = value
+                            .trim()
+                            .parse()
+                            .context("Expected a block count (1–4096)")?;
+                    } else {
+                        sample.block_bytes = config::parse_sample_bytes(value)?;
+                    }
+                    sample.validate()?;
+                    p.sample = sample;
                 } else {
-                    let n = value
-                        .trim()
-                        .parse::<i64>()
-                        .context("Expected an integer number of bytes")?;
-                    ensure!(n >= 0, "Negative size");
-                    let n = n as u64;
+                    let n = config::parse_bytes(value)?;
                     match i {
                         2 => {
                             ensure!(n > 0 && n <= p.max, "Expected 1..=maximum");
@@ -255,6 +262,7 @@ impl App {
             2 => p.min.to_string(),
             3 => p.max.to_string(),
             4 => {
+                ensure!(!p.sampled, "Sampling always uses BLAKE3");
                 p.algorithm = match p.algorithm {
                     Algorithm::Blake3 => Algorithm::Xxh3,
                     Algorithm::Xxh3 => Algorithm::Crc32,
@@ -276,6 +284,7 @@ impl App {
                 return Ok(());
             }
             10 => {
+                ensure!(!p.sampled, "Prehash is only used for full scans");
                 p.prehash = !p.prehash;
                 return Ok(());
             }
@@ -295,6 +304,15 @@ impl App {
                 return Ok(());
             }
             15 => {
+                p.sampled = !p.sampled;
+                if p.sampled {
+                    self.note = "SAMPLED: differences outside the blocks can be missed".into();
+                }
+                return Ok(());
+            }
+            16 => p.sample.blocks.to_string(),
+            17 => p.sample.block_bytes.to_string(),
+            18 => {
                 let v = &mut self.config.settings.protocol;
                 let list = config::PROTOCOLS;
                 *v = list[(list.iter().position(|k| k == v).unwrap() + 1) % list.len()].into();
@@ -522,10 +540,10 @@ impl App {
                 }
             }
             Page::Review if k == Key::Char('Y') => {
-                if self.plan.as_ref().unwrap().all_copies {
-                    self.ask(Confirm::All);
+                if self.plan.as_ref().unwrap().requires_sample_consent() {
+                    self.ask(Confirm::SampleRisk);
                 } else {
-                    self.execute();
+                    self.confirm_last_copy();
                 }
             }
             Page::Palette | Page::Help if enter => {
@@ -595,6 +613,10 @@ impl App {
             }
             _ if self.job.is_some() => bail!("Job active · scan settings and operations locked"),
             "scan" => {
+                ensure!(
+                    !self.config.current.sampled || !self.config.strict(),
+                    "Strict validation requires full hashing. Disable sampling or strict mode."
+                );
                 ensure!(
                     !self.config.current.include.is_empty(),
                     "Add an included directory first"

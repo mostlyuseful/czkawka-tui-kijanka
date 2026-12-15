@@ -23,6 +23,43 @@ impl From<Algorithm> for HashType {
         }
     }
 }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Sampling {
+    pub blocks: u32,
+    pub block_bytes: u32,
+}
+impl Default for Sampling {
+    fn default() -> Self {
+        Self {
+            blocks: 16,
+            block_bytes: 1024 * 1024,
+        }
+    }
+}
+impl Sampling {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=4096).contains(&self.blocks),
+            "Sample count N must be 1..=4096"
+        );
+        ensure!(
+            (1..=64 * 1024 * 1024).contains(&self.block_bytes),
+            "Sample bytes M must be 1..=67108864"
+        );
+        Ok(())
+    }
+    pub fn budget(&self) -> u64 {
+        (u64::from(self.blocks) + 2) * u64::from(self.block_bytes)
+    }
+    pub fn label(&self) -> String {
+        format!(
+            "SAMPLED · ({}+2) × {} B · BLAKE3",
+            self.blocks, self.block_bytes
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Profile {
@@ -34,6 +71,8 @@ pub struct Profile {
     pub min: u64,
     pub max: u64,
     pub algorithm: Algorithm,
+    pub sampled: bool,
+    pub sample: Sampling,
     pub extensions: Vec<String>,
     pub exclude_extensions: Vec<String>,
     pub exclude_patterns: Vec<String>,
@@ -56,6 +95,8 @@ impl Default for Profile {
             min: 1,
             max: u64::MAX >> 1,
             algorithm: Algorithm::Blake3,
+            sampled: false,
+            sample: Sampling::default(),
             extensions: vec![],
             exclude_extensions: vec![],
             exclude_patterns: vec![],
@@ -119,7 +160,9 @@ pub struct Results {
     pub groups: Vec<Group>,
     pub references: Vec<PathBuf>,
     pub algorithm: Algorithm,
+    pub sampling: Option<Sampling>,
     pub warnings: Vec<String>,
+    pub timings: Vec<String>,
 }
 
 pub fn clean(s: &str) -> String {

@@ -47,6 +47,120 @@ fn run(p: &Profile) -> (Results, Vec<String>) {
 }
 
 #[test]
+fn sampled_cache_and_cleanup() {
+    if !isolated("sampled_cache_and_cleanup") {
+        return;
+    }
+    use kijanka::{
+        actions::{self, Action},
+        model::Sampling,
+    };
+    use std::{
+        collections::{HashMap, HashSet},
+        os::unix::fs::FileExt,
+    };
+    fs::create_dir("data").unwrap();
+    fs::create_dir("ref").unwrap();
+    let source = Path::new("data/movie");
+    let keeper = Path::new("ref/original");
+    for path in [source, keeper] {
+        fs::File::create(path).unwrap().set_len(64 << 20).unwrap();
+    }
+    let mut p = Profile {
+        include: vec!["data".into()],
+        reference: vec!["ref".into()],
+        sampled: true,
+        algorithm: Algorithm::Crc32,
+        ..Profile::default()
+    };
+    let (r, progress) = run(&p);
+    assert_eq!(r.groups.len(), 1, "{progress:?} {:?}", r.warnings);
+    assert_eq!(r.sampling, Some(Sampling::default()));
+    assert_eq!(r.algorithm, Algorithm::Blake3);
+    assert_eq!(r.groups[0].files.len(), 2);
+    assert!(r.groups[0].files.iter().any(|m| m.reference));
+    assert!(
+        progress
+            .iter()
+            .any(|s| s.contains("36.0 MiB read · 0 cached")),
+        "{progress:?}"
+    );
+    let cache = Path::new("cache/kijanka/sample-v1.blake3");
+    assert_eq!(cache.metadata().unwrap().len(), 2 * 64 + 32);
+    assert!(
+        run(&p)
+            .1
+            .iter()
+            .any(|s| s.contains("0.0 B read · 2 cached"))
+    );
+    p.sample.blocks = 2;
+    assert!(
+        run(&p)
+            .1
+            .iter()
+            .any(|s| s.contains("8.0 MiB read · 0 cached"))
+    );
+    p.sample.block_bytes = 4096;
+    assert!(
+        run(&p)
+            .1
+            .iter()
+            .any(|s| s.contains("32.0 KiB read · 0 cached"))
+    );
+    let bytes = fs::read(cache).unwrap();
+    p.sampled = false;
+    assert!(run(&p).0.sampling.is_none());
+    assert_eq!(bytes, fs::read(cache).unwrap());
+    p.sampled = true;
+    p.cache = false;
+    assert!(
+        run(&p)
+            .1
+            .iter()
+            .any(|s| s.contains("32.0 KiB read · 0 cached"))
+    );
+    assert_eq!(bytes, fs::read(cache).unwrap());
+    p.cache = true;
+    let marked = HashSet::from([source.canonicalize().unwrap()]);
+    let plan = |strict| actions::plan(&r, &marked, &HashMap::new(), Action::Delete, strict);
+    assert!(plan(true).is_err());
+    let report = actions::execute(plan(false).unwrap(), Arc::default(), unbounded().0);
+    assert!(report[0].contains("not accepted") && source.exists());
+    let mut confirmed = plan(false).unwrap();
+    confirmed.accept_sample_risk();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(keeper)
+        .unwrap()
+        .write_all_at(b"x", (64 << 20) - 1)
+        .unwrap();
+    let report = actions::execute(confirmed, Arc::default(), unbounded().0);
+    assert!(
+        report[0].contains("mismatch") && source.exists(),
+        "{report:?}"
+    );
+    let (changed, messages) = run(&p);
+    assert!(changed.groups.is_empty());
+    assert!(
+        messages.iter().any(|s| s.contains("1 cached")),
+        "{messages:?}"
+    );
+    fs::write(cache, b"corrupt").unwrap();
+    assert!(
+        run(&p)
+            .0
+            .warnings
+            .iter()
+            .any(|s| s.contains("Ignoring sample cache"))
+    );
+    fs::remove_file(cache).unwrap();
+    symlink(keeper.canonicalize().unwrap(), cache).unwrap();
+    let (recovered, _) = run(&p);
+    assert!(recovered.groups.is_empty() && !recovered.warnings.is_empty());
+    assert!(cache.is_symlink() && keeper.metadata().unwrap().len() == 64 << 20);
+}
+
+#[test]
 fn cache_and_hash() {
     if !isolated("cache_and_hash") {
         return;

@@ -200,8 +200,12 @@ fn workspace(f: &mut Frame, app: &mut App, preview: &mut Preview, area: Rect) {
         .collect::<Vec<_>>()
         .join("   ");
     let label = format!(
-        "Next scan · {:?}{}{}",
-        app.config.current.algorithm,
+        "Next scan · {}{}{}",
+        if app.config.current.sampled {
+            app.config.current.sample.label()
+        } else {
+            format!("{:?}", app.config.current.algorithm)
+        },
         if app.config.transient {
             " · CLI overrides"
         } else {
@@ -289,11 +293,17 @@ fn panel(f: &mut Frame, app: &mut App, area: Rect) -> String {
         Page::Details => ("File details", "←→ horizontal · Esc close"),
         Page::Review => (
             "Review file operations · check all pages",
-            "Y execute · Esc cancel · ↑↓ scroll · ←→ horizontal",
+            if app.plan.as_ref().unwrap().requires_sample_consent() {
+                "Y continue to risk warning · Esc cancel · arrows scroll"
+            } else {
+                "Y execute · Esc cancel · ↑↓ scroll · ←→ horizontal"
+            },
         ),
         Page::Confirm => (
             "Confirm",
-            if app.confirmation_key() == 'A' {
+            if app.confirmation_key() == 'R' {
+                "R accept sampled-only verification · any other key cancels"
+            } else if app.confirmation_key() == 'A' {
                 "A remove all originals · any other key cancels"
             } else {
                 "Y confirm · any other key cancels"
@@ -311,6 +321,24 @@ fn panel(f: &mut Frame, app: &mut App, area: Rect) -> String {
         )
     } else {
         title.into()
+    };
+    let area = if page == Page::Settings && area.height >= 8 {
+        let layout = if area.width >= 110 {
+            Layout::horizontal([Constraint::Min(60), Constraint::Length(46)])
+        } else {
+            Layout::vertical([Constraint::Min(3), Constraint::Length(6)])
+        };
+        let [list, help] = layout.areas(area);
+        let (title, text) = app.setting_help();
+        f.render_widget(
+            Paragraph::new(text)
+                .wrap(Wrap { trim: true })
+                .block(block(format!("Help · {title}"), false)),
+            help,
+        );
+        list
+    } else {
+        area
     };
     let b = block(header, true);
     let r = b.inner(area);
@@ -413,7 +441,13 @@ pub fn render(f: &mut Frame, app: &mut App, preview: &mut Preview) {
         f,
         head,
         format!(
-            " KIJANKA  /  Hash   {} marked · {} hidden · {} · est. {}",
+            " KIJANKA  /  {}   {} marked · {} hidden · {} · est. {}",
+            if t.data.sampling.is_some() || (t.data.groups.is_empty() && app.config.current.sampled)
+            {
+                "SAMPLED"
+            } else {
+                "Hash"
+            },
             s.marked.len(),
             t.hidden,
             bytes(s.logical),

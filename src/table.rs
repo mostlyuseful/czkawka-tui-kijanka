@@ -27,11 +27,20 @@ pub struct Index {
 impl Index {
     pub fn build(data: &Results, q: &Query) -> Self {
         let mut index = Self::default();
+        index.ordered.reserve(data.groups.len());
+        index.counts.reserve(data.groups.len());
+        index.potential.reserve(data.groups.len());
+        if q.filter.is_empty() {
+            index
+                .available
+                .reserve(data.groups.iter().map(|g| g.files.len()).sum());
+        }
+        let mut ids = HashSet::new();
         let needle = q.filter.to_lowercase();
         for (g, group) in data.groups.iter().enumerate() {
             let files = &group.files;
-            let mut ids = HashSet::new();
-            let mut visible = vec![];
+            ids.clear();
+            let mut visible = Vec::with_capacity(files.len());
             // Always represent a shared inode by a protected name first.
             for (i, f) in files
                 .iter()
@@ -49,11 +58,23 @@ impl Index {
                 visible.push(i);
             }
             index.counts.push(ids.len());
-            index.potential.push(review::potential(group));
+            // The common case needs no second path set or per-inode map.
+            // Fall back to the full accounting for aliases or external links.
+            let potential = if ids.len() == files.len() && files.iter().all(|f| f.stamp.links == 1)
+            {
+                let candidates = files.iter().filter(|f| !f.reference).count();
+                files[0]
+                    .stamp
+                    .size
+                    .saturating_mul(candidates.min(files.len() - 1) as u64)
+            } else {
+                review::potential(group)
+            };
+            index.potential.push(potential);
             if visible.is_empty() {
                 continue;
             }
-            visible.sort_by(|&i, &j| {
+            visible.sort_unstable_by(|&i, &j| {
                 let a = &files[i];
                 let b = &files[j];
                 match q.files {
