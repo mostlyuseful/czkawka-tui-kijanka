@@ -1,6 +1,6 @@
 use crossbeam_channel::unbounded;
 use kijanka::{
-    model::{Algorithm, Profile, Results},
+    model::{Algorithm, Evidence, Profile, Results, Tool},
     scan,
 };
 use std::{
@@ -69,14 +69,13 @@ fn sampled_cache_and_cleanup() {
     let mut p = Profile {
         include: vec!["data".into()],
         reference: vec!["ref".into()],
-        sampled: true,
+        tool: Tool::Sampled,
         algorithm: Algorithm::Crc32,
         ..Profile::default()
     };
     let (r, progress) = run(&p);
     assert_eq!(r.groups.len(), 1, "{progress:?} {:?}", r.warnings);
-    assert_eq!(r.sampling, Some(Sampling::default()));
-    assert_eq!(r.algorithm, Algorithm::Blake3);
+    assert_eq!(r.evidence, Evidence::Sampled(Sampling::default()));
     assert_eq!(r.groups[0].files.len(), 2);
     assert!(r.groups[0].files.iter().any(|m| m.reference));
     assert!(
@@ -108,10 +107,10 @@ fn sampled_cache_and_cleanup() {
             .any(|s| s.contains("32.0 KiB read · 0 cached"))
     );
     let bytes = fs::read(cache).unwrap();
-    p.sampled = false;
-    assert!(run(&p).0.sampling.is_none());
+    p.tool = Tool::Hash;
+    assert_eq!(run(&p).0.evidence, Evidence::Hash(Algorithm::Crc32));
     assert_eq!(bytes, fs::read(cache).unwrap());
-    p.sampled = true;
+    p.tool = Tool::Sampled;
     p.cache = false;
     assert!(
         run(&p)
@@ -182,7 +181,7 @@ fn cache_and_hash() {
     assert!(first.warnings.is_empty(), "{:?}", first.warnings);
     assert_eq!(first.groups.len(), 1);
     assert_eq!(first.groups[0].files.len(), 2);
-    assert_eq!(first.groups[0].hash.len(), 64);
+    assert_eq!(first.groups[0].key.len(), 64);
     assert!(
         events.iter().any(|e| e.starts_with("[...] Scanning")),
         "{events:?}"
@@ -194,7 +193,7 @@ fn cache_and_hash() {
         "{events:?}"
     );
     let (second, events) = run(&p);
-    assert_eq!(second.groups[0].hash, first.groups[0].hash);
+    assert_eq!(second.groups[0].key, first.groups[0].key);
     assert_eq!(
         events
             .iter()

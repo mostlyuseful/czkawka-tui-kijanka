@@ -359,7 +359,7 @@ mod tests {
         };
         let run = |p: &Profile| scan::run(p, Arc::default(), unbounded().0).unwrap();
         assert!(run(&p).groups.is_empty());
-        p.sampled = true;
+        p.tool = crate::model::Tool::Sampled;
         let r = run(&p);
         assert_eq!(r.groups.len(), 1);
         let dest = root.join("out");

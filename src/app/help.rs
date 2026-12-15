@@ -18,7 +18,7 @@ impl App {
                 ),
             );
         }
-        let i = pos - 3 - count;
+        let i = self.options()[pos - 3 - count];
         let texts = [
             "Search subdirectories too. Default: On.",
             "Skip other filesystems such as mounted archives. Default: Off.",

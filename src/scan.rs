@@ -1,5 +1,5 @@
 //! Core always traverses. Sampling uses its size candidates, never the full-hash pipeline.
-use crate::model::{Group, Member, Profile, Results, Stamp, bytes, clean, show};
+use crate::model::{Evidence, Group, Member, Profile, Results, Stamp, Tool, bytes, clean, show};
 use crate::sampling::Cache;
 use anyhow::{Context, Result, bail, ensure};
 use crossbeam_channel::{Sender, unbounded};
@@ -8,7 +8,7 @@ use czkawka_core::{
         config_cache_path::{get_config_cache_path, set_config_cache_path},
         model::CheckingMethod,
         progress_data::{DuplicateStage, ProgressData, ToolStage},
-        tool_data::CommonData,
+        tool_data::{CommonData, DeleteMethod},
         traits::Search,
     },
     tools::duplicate::{
@@ -96,7 +96,7 @@ fn cache_dir(profile: &Profile, protected: &[PathBuf]) -> Result<PathBuf> {
         (m.dev(), m.ino()) == *identity,
         "cache directory was replaced"
     );
-    if profile.sampled {
+    if profile.tool == Tool::Sampled {
         return Ok(dir.clone());
     }
     // Core opens these with truncate and follows symlinks. Never let a
@@ -164,6 +164,11 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
     let mut excluded = roots("excluded", &p.exclude)?;
     let mut refs = roots("reference", &p.reference)?;
     let mut review = Preflight::default();
+    review.lines.push(format!(
+        "Tool: {} · {}",
+        p.tool.label(),
+        p.evidence().label()
+    ));
     let mut notices = Vec::new();
     for (role, requested, resolved) in [
         ("Include", &p.include, &included),
@@ -264,7 +269,7 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
             .lines
             .push("Only groups with a reference and an ordinary copy are shown.".into());
     }
-    if let Some(sample) = p.sampled.then_some(p.sample) {
+    if let Evidence::Sampled(sample) = p.evidence() {
         review
             .lines
             .push(format!("{} · differences may be missed", sample.label()));
@@ -283,7 +288,7 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
                     !included.iter().any(|r| r.starts_with(&dir)),
                     "Disable cache to scan the cache directory"
                 );
-                if p.sampled {
+                if p.tool == Tool::Sampled {
                     sample_cache = Some(dir.clone());
                 }
                 if under(&dir, &included) && !under(&dir, &excluded) {
@@ -292,7 +297,7 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
                         .push(format!("Exclude   {} (cache)", show(&dir)));
                 }
                 excluded.push(dir);
-                !p.sampled
+                p.tool == Tool::Hash
             }
             Err(e) => {
                 result.warnings.push(clean(&format!(
@@ -302,10 +307,9 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
             }
         };
     let mut core = DuplicateFinder::new(DuplicateFinderParameters::new(
-        if p.sampled {
-            CheckingMethod::Size
-        } else {
-            CheckingMethod::Hash
+        match p.tool {
+            Tool::Sampled => CheckingMethod::Size,
+            Tool::Hash => CheckingMethod::Hash,
         },
         p.algorithm.into(),
         cache && p.prehash,
@@ -313,14 +317,34 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
         p.prehash_min,
         false,
     ));
+    configure(&mut core, p, &included, &excluded, cache)?;
+    review.lines.extend(result.warnings.iter().cloned());
+    Ok(Prepared {
+        review,
+        core,
+        included,
+        excluded,
+        sample_cache,
+    })
+}
+
+/// Core search can also perform deletion. Never let a scanner own mutations.
+fn configure(
+    core: &mut impl CommonData,
+    p: &Profile,
+    included: &[PathBuf],
+    excluded: &[PathBuf],
+    cache: bool,
+) -> Result<()> {
+    core.set_delete_method(DeleteMethod::None);
     core.set_use_cache(cache);
     core.set_hide_hard_links(false);
     core.set_recursive_search(p.recursive);
     core.set_exclude_other_filesystems(p.one_fs);
     core.set_minimal_file_size(p.min);
     core.set_maximal_file_size(p.max);
-    core.set_included_paths(included.clone());
-    core.set_excluded_paths(excluded.clone());
+    core.set_included_paths(included.to_vec());
+    core.set_excluded_paths(excluded.to_vec());
     core.set_allowed_extensions(p.extensions.clone());
     core.set_excluded_extensions(p.exclude_extensions.clone());
     core.set_excluded_items(p.exclude_patterns.clone());
@@ -337,14 +361,7 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
         "{}",
         clean(&messages.errors.join("; "))
     );
-    review.lines.extend(result.warnings.iter().cloned());
-    Ok(Prepared {
-        review,
-        core,
-        included,
-        excluded,
-        sample_cache,
-    })
+    Ok(())
 }
 
 fn status(data: ProgressData) -> String {
@@ -426,37 +443,15 @@ pub fn run(profile: &Profile, stop: Arc<AtomicBool>, progress: Sender<String>) -
     run_reviewed(profile, stop, progress, None)
 }
 
-pub fn run_reviewed(
-    profile: &Profile,
-    stop: Arc<AtomicBool>,
-    progress: Sender<String>,
-    expected: Option<&Preflight>,
-) -> Result<Results> {
-    let started = Instant::now();
+/// Keep progress, cancellation and diagnostics the same for every adapter.
+fn search(
+    core: &mut (impl CommonData + Search),
+    stop: &Arc<AtomicBool>,
+    progress: &Sender<String>,
+    result: &mut Results,
+    started: Instant,
+) -> Result<()> {
     let cancelled = || stop.load(Ordering::Relaxed);
-    ensure!(!cancelled(), "Scan cancelled");
-    let mut result = Results {
-        algorithm: if profile.sampled {
-            crate::model::Algorithm::Blake3
-        } else {
-            profile.algorithm
-        },
-        sampling: profile.sampled.then_some(profile.sample),
-        ..Results::default()
-    };
-    let _ = progress.try_send("[...] Checking directories".into());
-    let Prepared {
-        review,
-        mut core,
-        included,
-        excluded,
-        sample_cache,
-    } = prepare(profile, &mut result)?;
-    ensure!(
-        expected.is_none_or(|e| *e == review),
-        "Directories or exclusions changed since preflight; review again"
-    );
-    ensure!(!cancelled(), "Scan cancelled");
     let core_start = Instant::now();
     result
         .timings
@@ -465,7 +460,7 @@ pub fn run_reviewed(
     // boundaries are estimates from notifications; total wall time is exact.
     let stages = thread::scope(|scope| {
         let (tx, rx) = unbounded::<ProgressData>();
-        let ui = &progress;
+        let ui = progress;
         let observer = scope.spawn(move || {
             let mut timings = vec![];
             let mut phase = None;
@@ -491,7 +486,7 @@ pub fn run_reviewed(
             }
             timings
         });
-        core.search(&stop, Some(&tx));
+        core.search(stop, Some(&tx));
         drop(tx);
         observer.join().unwrap()
     });
@@ -515,13 +510,42 @@ pub fn run_reviewed(
     for message in &messages.messages {
         let _ = progress.try_send(clean(message));
     }
+    Ok(())
+}
+
+pub fn run_reviewed(
+    profile: &Profile,
+    stop: Arc<AtomicBool>,
+    progress: Sender<String>,
+    expected: Option<&Preflight>,
+) -> Result<Results> {
+    let started = Instant::now();
+    let cancelled = || stop.load(Ordering::Relaxed);
+    ensure!(!cancelled(), "Scan cancelled");
+    let mut result = Results {
+        evidence: profile.evidence(),
+        ..Results::default()
+    };
+    let _ = progress.try_send("[...] Checking directories".into());
+    let Prepared {
+        review,
+        mut core,
+        included,
+        excluded,
+        sample_cache,
+    } = prepare(profile, &mut result)?;
+    ensure!(
+        expected.is_none_or(|e| *e == review),
+        "Directories or exclusions changed since preflight; review again"
+    );
+    ensure!(!cancelled(), "Scan cancelled");
+    search(&mut core, &stop, &progress, &mut result, started)?;
     // Core's hash_reference_folders partitions by path, drops groups without
     // both roles, then discards *all but one* reference. Apply that predicate
     // to the unprojected Core groups instead, retaining every protected alias.
-    let candidates: Vec<_> = if profile.sampled {
-        core.get_files_sorted_by_size().values().collect()
-    } else {
-        core.get_files_sorted_by_hash().values().flatten().collect()
+    let candidates: Vec<_> = match result.evidence {
+        Evidence::Sampled(_) => core.get_files_sorted_by_size().values().collect(),
+        Evidence::Hash(_) => core.get_files_sorted_by_hash().values().flatten().collect(),
     };
     let total: usize = candidates.iter().map(|g| g.len()).sum();
     let workers = thread::available_parallelism()
@@ -607,7 +631,7 @@ pub fn run_reviewed(
         .timings
         .push(format!("Group ordering: {:.2?}", sorting.elapsed()));
     let sampling = Instant::now();
-    if profile.sampled {
+    if profile.tool == Tool::Sampled {
         let _ = progress.try_send("Loading sample cache".into());
     }
     let mut cache = Cache::open(sample_cache, &mut result.warnings, &stop);
@@ -616,7 +640,7 @@ pub fn run_reviewed(
     let total: usize = groups.iter().map(|(_, files)| files.len()).sum();
     for (hash, files) in groups {
         ensure!(!cancelled(), "Scan cancelled");
-        if let Some(sample) = result.sampling {
+        if let Evidence::Sampled(sample) = result.evidence {
             let mut buckets = BTreeMap::<[u8; 32], Vec<Member>>::new();
             for f in files {
                 ensure!(!cancelled(), "Scan cancelled");
@@ -639,16 +663,16 @@ pub fn run_reviewed(
             for (hash, files) in buckets {
                 if eligible(&files, &result.references) {
                     result.groups.push(Group {
-                        hash: blake3::Hash::from_bytes(hash).to_hex().to_string(),
+                        key: blake3::Hash::from_bytes(hash).to_hex().to_string(),
                         files,
                     });
                 }
             }
         } else {
-            result.groups.push(Group { hash, files });
+            result.groups.push(Group { key: hash, files });
         }
     }
-    if profile.sampled {
+    if profile.tool == Tool::Sampled {
         ensure!(!cancelled(), "Scan cancelled");
         let _ = progress.try_send(format!(
             "Sampled {processed} · {} read · {} cached",

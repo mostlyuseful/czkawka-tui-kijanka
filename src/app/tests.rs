@@ -150,13 +150,47 @@ fn invalid_units_and_out_of_range_edits_keep_original_settings() {
 }
 
 #[test]
+fn sidebar_and_palette_switch_tools_without_reusing_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = scanned(dir.path());
+    press(&mut a, " :sampled\n");
+    assert!(a.note.contains("Clear marks"));
+    assert_eq!(a.config.current.tool, Tool::Hash);
+    assert_eq!(a.table.selection.marked.len(), 1);
+    press(&mut a, " \t\tj\n");
+    assert_eq!(a.config.current.tool, Tool::Sampled);
+    assert_eq!(a.page(), Some(Page::Settings));
+    assert!(!a.items().iter().any(|s| s.contains("Prehash")));
+    assert!(a.table.rows.is_empty() && a.scanned_profile.is_none());
+    assert!(a.report.is_empty());
+    interactive_scan(&mut a);
+    assert_eq!(
+        a.table.data.evidence,
+        Evidence::Sampled(Sampling::default())
+    );
+    press(&mut a, " d");
+    wait(&mut a);
+    assert!(a.plan.as_ref().unwrap().requires_sample_consent());
+    press(&mut a, "\x1b /a.jpg\n:hash\n");
+    wait(&mut a);
+    assert_eq!(a.config.current.tool, Tool::Hash);
+    assert!(a.table.rows.is_empty() && a.table.query.filter.is_empty());
+    assert!(a.plan.is_none());
+    interactive_scan(&mut a);
+    assert_eq!(a.table.data.evidence, Evidence::Hash(Algorithm::Blake3));
+    press(&mut a, " d");
+    wait(&mut a);
+    assert!(!a.plan.as_ref().unwrap().requires_sample_consent());
+}
+
+#[test]
 fn sampled_profile_and_risk_prompt() {
     let d = tempfile::tempdir().unwrap();
     let mut a = scanned(d.path());
     press(&mut a, "c");
     send(&mut a, Key::End);
     press(&mut a, "kkkk ");
-    assert!(a.config.current.sampled);
+    assert_eq!(a.config.current.tool, Tool::Sampled);
     press(&mut a, "j\n");
     send(&mut a, Key::Backspace);
     send(&mut a, Key::Backspace);
@@ -165,14 +199,15 @@ fn sampled_profile_and_risk_prompt() {
     press(&mut a, "\x1brnvideo\n");
     let args = Cli::parse_from(["kijanka", "--profile", "video"]);
     let config = Config::open(&args, d.path().join("config.toml")).unwrap();
-    assert!(config.current.sampled);
+    assert_eq!(config.current.tool, Tool::Sampled);
     assert_eq!(config.current.sample.blocks, 2);
     let args = Cli::parse_from(["kijanka", "other"]);
-    assert!(
-        !Config::open(&args, d.path().join("config.toml"))
+    assert_eq!(
+        Config::open(&args, d.path().join("config.toml"))
             .unwrap()
             .current
-            .sampled
+            .tool,
+        Tool::Hash
     );
     interactive_scan(&mut a);
     assert!(screen(&mut a, 80, 24).contains("SAMPLED"));
@@ -634,7 +669,7 @@ fn many_groups_keep_identity_across_sort_and_collapse() {
     press(&mut a, "\x1b");
     let groups = (0..10000u64)
         .map(|g| Group {
-            hash: g.to_string(),
+            key: g.to_string(),
             files: (0..2)
                 .map(|i| Member {
                     path: format!("/root/{g}/{i}").into(),

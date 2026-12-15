@@ -1,4 +1,5 @@
 use anyhow::{Result, ensure};
+use clap::ValueEnum;
 use czkawka_core::common::model::HashType;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -6,6 +7,62 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
+
+/// The same catalog drives CLI parsing, the keyboard selector and the palette.
+/// Full and sampled duplicate searches are distinct because their evidence and
+/// consent requirements must never be inferred from mutable setup controls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Tool {
+    #[default]
+    Hash,
+    Sampled,
+}
+
+impl Tool {
+    pub fn all() -> &'static [Self] {
+        Self::value_variants()
+    }
+
+    pub fn id(self) -> String {
+        self.to_possible_value().unwrap().get_name().to_owned()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hash => "Hash",
+            Self::Sampled => "SAMPLED",
+        }
+    }
+
+    pub fn operations(self) -> &'static [Operation] {
+        use Operation::*;
+        match self {
+            Self::Hash | Self::Sampled => &[Trash, Transfer, Hardlink, Symlink, Delete],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Trash,
+    Transfer,
+    Hardlink,
+    Symlink,
+    Delete,
+}
+
+impl Operation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Trash => "Trash",
+            Self::Transfer => "Move / copy…",
+            Self::Hardlink => "Replace with hardlinks",
+            Self::Symlink => "Replace with symlinks",
+            Self::Delete => "PERMANENT DELETE",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum Algorithm {
@@ -71,7 +128,7 @@ pub struct Profile {
     pub min: u64,
     pub max: u64,
     pub algorithm: Algorithm,
-    pub sampled: bool,
+    pub tool: Tool,
     pub sample: Sampling,
     pub extensions: Vec<String>,
     pub exclude_extensions: Vec<String>,
@@ -95,7 +152,7 @@ impl Default for Profile {
             min: 1,
             max: u64::MAX >> 1,
             algorithm: Algorithm::Blake3,
-            sampled: false,
+            tool: Tool::Hash,
             sample: Sampling::default(),
             extensions: vec![],
             exclude_extensions: vec![],
@@ -152,15 +209,52 @@ pub struct Member {
 }
 #[derive(Debug, Clone)]
 pub struct Group {
-    pub hash: String,
+    /// A grouping key, not proof of content equality without the scan evidence.
+    pub key: String,
     pub files: Vec<Member>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evidence {
+    Hash(Algorithm),
+    Sampled(Sampling),
+}
+
+impl Default for Evidence {
+    fn default() -> Self {
+        Self::Hash(Algorithm::default())
+    }
+}
+
+impl Profile {
+    pub fn evidence(&self) -> Evidence {
+        match self.tool {
+            Tool::Hash => Evidence::Hash(self.algorithm),
+            Tool::Sampled => Evidence::Sampled(self.sample),
+        }
+    }
+}
+
+impl Evidence {
+    pub fn tool(self) -> Tool {
+        match self {
+            Self::Hash(_) => Tool::Hash,
+            Self::Sampled(_) => Tool::Sampled,
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Hash(algorithm) => format!("{algorithm:?}"),
+            Self::Sampled(sample) => sample.label(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Results {
     pub groups: Vec<Group>,
     pub references: Vec<PathBuf>,
-    pub algorithm: Algorithm,
-    pub sampling: Option<Sampling>,
+    pub evidence: Evidence,
     pub warnings: Vec<String>,
     pub timings: Vec<String>,
 }

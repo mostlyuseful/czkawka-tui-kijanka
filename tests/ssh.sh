@@ -54,6 +54,24 @@ expect_text() {
 tm -f /dev/null new-session -d -x 80 -y 24 "$sshcmd; echo status=\$?; sleep 15"
 expect_text 'Scan complete'
 expect_text 'REF K'
+# Exercise the tool selector on a narrow PTY, then return via the palette.
+tm send-keys Tab Tab Down Enter
+expect_text 'SAMPLED: differences'
+tm send-keys S
+expect_text 'Scan preflight'
+tm send-keys Enter
+expect_text 'Scan complete'
+expect_text 'SAMPLED'
+tm send-keys -l ':hash'
+tm send-keys Enter
+expect_text 'Hash · review options'
+tm send-keys Escape
+expect_text 'No results to review'
+tm send-keys s
+expect_text 'Scan preflight'
+tm send-keys Enter
+expect_text 'Scan complete'
+expect_text 'REF K'
 tm send-keys w
 expect_text 'Precedence: exclude'
 tm send-keys Escape

@@ -1,5 +1,5 @@
 use crate::{
-    app::{App, Focus, Full, Page, ROLES, TOOLS},
+    app::{App, Focus, Full, Page, ROLES},
     table::{FILES, GROUPS, Row},
 };
 use kijanka::{model::*, preview::Preview};
@@ -90,7 +90,7 @@ fn table(f: &mut Frame, app: &mut App, r: Rect) {
     if t.rows.is_empty() {
         let msg = if t.data.groups.is_empty() {
             format!(
-                "\n  No results to review\n\n  {}  Directories and scan options\n  {}  Start hash scan\n  {}  Find a command",
+                "\n  No results to review\n\n  {}  Directories and scan options\n  {}  Start scan\n  {}  Find a command",
                 app.config.settings.key("settings"),
                 app.config.settings.key("scan"),
                 app.config.settings.key("palette")
@@ -201,11 +201,7 @@ fn workspace(f: &mut Frame, app: &mut App, preview: &mut Preview, area: Rect) {
         .join("   ");
     let label = format!(
         "Next scan · {}{}{}",
-        if app.config.current.sampled {
-            app.config.current.sample.label()
-        } else {
-            format!("{:?}", app.config.current.algorithm)
-        },
+        app.config.current.evidence().label(),
         if app.config.transient {
             " · CLI overrides"
         } else {
@@ -223,7 +219,7 @@ fn workspace(f: &mut Frame, app: &mut App, preview: &mut Preview, area: Rect) {
     let image =
         app.preview && (area.width >= 100 || app.focus == Focus::Preview || app.force_preview);
     let [side, list, pane] = Layout::horizontal([
-        Constraint::Length(if tools { 16 } else { 0 }),
+        Constraint::Length(if tools { 21 } else { 0 }),
         Constraint::Min(24),
         Constraint::Percentage(if image { 33 } else { 0 }),
     ])
@@ -232,12 +228,15 @@ fn workspace(f: &mut Frame, app: &mut App, preview: &mut Preview, area: Rect) {
         let b = block("Tools", app.focus == Focus::Tools);
         let inner = b.inner(side);
         f.render_widget(b, side);
-        for (n, (_, label)) in TOOLS.iter().take(inner.height as usize).enumerate() {
+        let capacity = inner.height as usize;
+        let start = (app.tool_cursor + 1).saturating_sub(capacity);
+        for (n, tool) in Tool::all().iter().skip(start).take(capacity).enumerate() {
+            let active = *tool == app.config.current.tool;
             line(
                 f,
                 at(inner, n),
-                format!(" {label}"),
-                highlight(app.focus == Focus::Tools && n == app.tool),
+                format!("{} {}", if active { "›" } else { " " }, tool.label()),
+                highlight(app.focus == Focus::Tools && start + n == app.tool_cursor),
             );
         }
     }
@@ -482,12 +481,7 @@ pub fn render(f: &mut Frame, app: &mut App, preview: &mut Preview) {
         head,
         format!(
             " KIJANKA  /  {}   {} marked · {} hidden · {} · est. {}",
-            if t.data.sampling.is_some() || (t.data.groups.is_empty() && app.config.current.sampled)
-            {
-                "SAMPLED"
-            } else {
-                "Hash"
-            },
+            app.config.current.tool.label(),
             s.marked.len(),
             t.hidden,
             bytes(s.logical),
@@ -574,7 +568,7 @@ pub fn render(f: &mut Frame, app: &mut App, preview: &mut Preview) {
             f,
             prompt,
             format!(
-                "{} filter · {} keeper · {} details · {} palette · {} report · Tab panes",
+                "{} filter · {} keeper · {} details · {} palette · {} report · Tab tools",
                 app.config.settings.key("filter"),
                 app.config.settings.key("keeper"),
                 app.config.settings.key("details"),

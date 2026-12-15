@@ -262,7 +262,7 @@ impl App {
             2 => p.min.to_string(),
             3 => p.max.to_string(),
             4 => {
-                ensure!(!p.sampled, "Sampling always uses BLAKE3");
+                ensure!(p.tool != Tool::Sampled, "Sampling always uses BLAKE3");
                 p.algorithm = match p.algorithm {
                     Algorithm::Blake3 => Algorithm::Xxh3,
                     Algorithm::Xxh3 => Algorithm::Crc32,
@@ -284,7 +284,10 @@ impl App {
                 return Ok(());
             }
             10 => {
-                ensure!(!p.sampled, "Prehash is only used for full scans");
+                ensure!(
+                    p.tool != Tool::Sampled,
+                    "Prehash is only used for full scans"
+                );
                 p.prehash = !p.prehash;
                 return Ok(());
             }
@@ -304,10 +307,15 @@ impl App {
                 return Ok(());
             }
             15 => {
-                p.sampled = !p.sampled;
-                if p.sampled {
-                    self.note = "SAMPLED: differences outside the blocks can be missed".into();
-                }
+                let next = if p.tool == Tool::Sampled {
+                    Tool::Hash
+                } else {
+                    Tool::Sampled
+                };
+                self.switch_tool(next)?;
+                let row =
+                    3 + self.roots().count() + self.options().iter().position(|&n| n == i).unwrap();
+                self.panels.last_mut().unwrap().pos = row;
                 return Ok(());
             }
             16 => p.sample.blocks.to_string(),
@@ -333,7 +341,7 @@ impl App {
     fn settings_key(&mut self, k: Key) -> Result<()> {
         let pos = self.pos();
         let root = self.root();
-        let opt = pos.saturating_sub(3 + self.roots().count());
+        let opt = self.options()[pos.saturating_sub(3 + self.roots().count())];
         let chosen = if pos < 3 {
             Some(Field::Root(pos, None))
         } else if let Some((r, i, _)) = root {
@@ -471,7 +479,7 @@ impl App {
                     self.config.current = self.config.settings.profiles[&name].clone();
                     self.config.transient = false;
                     self.workspace();
-                    self.table = Table::default();
+                    self.reset_results();
                     self.note = format!("Loaded {name} · scan to review");
                 }
                 _ if enter || k == Key::Char(bindings.key("profile_new")) => {
@@ -529,13 +537,7 @@ impl App {
                 }
                 _ => (),
             },
-            Page::Actions if enter => match pos {
-                0 => self.plan(Action::Trash)?,
-                1 => self.open(Page::Transfer),
-                2 => self.plan(Action::Hardlink)?,
-                3 => self.plan(Action::Symlink)?,
-                _ => self.plan(Action::Delete)?,
-            },
+            Page::Actions if enter => self.operation(self.config.current.tool.operations()[pos])?,
             Page::Transfer => {
                 let t = &mut self.transfer;
                 match (k, pos) {
@@ -591,26 +593,35 @@ impl App {
                         self.open(Page::Custom);
                         self.refresh_suggestion();
                     }
-                    Command::Operation(id) => {
-                        ensure!(
-                            self.job.is_none() && !self.waiting(),
-                            "Wait for the current job"
-                        );
-                        ensure!(!self.table.selection.marked.is_empty(), "Mark files first");
-                        match id {
-                            "move" | "copy" => {
-                                self.transfer.copy = id == "copy";
-                                self.open(Page::Transfer);
-                            }
-                            "hardlink" => self.plan(Action::Hardlink)?,
-                            "symlink" => self.plan(Action::Symlink)?,
-                            "delete" => self.plan(Action::Delete)?,
-                            _ => unreachable!(),
+                    Command::Switch(tool) => self.switch_tool(tool)?,
+                    Command::Operation(op, id) => {
+                        self.operation(op)?;
+                        if op == Operation::Transfer {
+                            self.transfer.copy = id == "copy";
                         }
                     }
                 }
             }
             _ => (),
+        }
+        Ok(())
+    }
+    fn operation(&mut self, op: Operation) -> Result<()> {
+        ensure!(
+            self.job.is_none() && !self.waiting(),
+            "Wait for the current job"
+        );
+        ensure!(
+            self.config.current.tool.operations().contains(&op),
+            "Unavailable for this tool"
+        );
+        ensure!(!self.table.selection.marked.is_empty(), "Mark files first");
+        match op {
+            Operation::Trash => self.plan(Action::Trash)?,
+            Operation::Delete => self.plan(Action::Delete)?,
+            Operation::Hardlink => self.plan(Action::Hardlink)?,
+            Operation::Symlink => self.plan(Action::Symlink)?,
+            Operation::Transfer => self.open(Page::Transfer),
         }
         Ok(())
     }
@@ -669,7 +680,7 @@ impl App {
             _ if self.job.is_some() => bail!("Job active · scan settings and operations locked"),
             "scan" => {
                 ensure!(
-                    !self.config.current.sampled || !self.config.strict(),
+                    self.config.current.tool != Tool::Sampled || !self.config.strict(),
                     "Strict validation requires full hashing. Disable sampling or strict mode."
                 );
                 ensure!(
@@ -700,7 +711,7 @@ impl App {
                 ensure!(!self.table.selection.marked.is_empty(), "Mark files first");
                 self.open(Page::Actions);
             }
-            "trash" => return self.plan(Action::Trash),
+            "trash" => return self.operation(Operation::Trash),
             "groups" => {
                 self.table.query.groups = (self.table.query.groups + 1) % 3;
                 self.reindex();
@@ -782,7 +793,9 @@ impl App {
                     }
                 }
             }
-            Key::Enter if self.focus == Focus::Tools => self.command(TOOLS[self.tool].0)?,
+            Key::Enter if self.focus == Focus::Tools => {
+                self.switch_tool(Tool::all()[self.tool_cursor])?
+            }
             Key::Enter if self.focus == Focus::Preview => self.command("image")?,
             Key::Enter => self.table.fold(None),
             Key::Left | Key::Char('h') => self.table.fold(Some(true)),
@@ -791,7 +804,7 @@ impl App {
                 self.command(self.config.settings.command(c).unwrap())?
             }
             _ if self.focus == Focus::Tools => {
-                self.tool = offset(self.tool, k, TOOLS.len(), self.page_size)
+                self.tool_cursor = offset(self.tool_cursor, k, Tool::all().len(), self.page_size)
             }
             _ => {
                 self.table.cursor =

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
-use kijanka::model::{Profile, clean, show};
+use kijanka::model::{Profile, Tool, clean, show};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -12,7 +12,7 @@ use std::{
 #[derive(Parser, Debug)]
 #[command(
     version,
-    about = "Interactive duplicate review on the host filesystem. Run inside tmux for persistent sessions."
+    about = "Interactive file review on the host filesystem. Run inside tmux for persistent sessions."
 )]
 pub struct Cli {
     /// Replace the included roots for this session
@@ -31,6 +31,9 @@ pub struct Cli {
     /// Override terminal graphics detection for this session
     #[arg(long,value_parser=["auto","kitty","sixel","iterm2","blocks","text"])]
     pub protocol: Option<String>,
+    /// Choose a scan tool for this session
+    #[arg(long, value_enum, conflicts_with = "sampled")]
+    pub tool: Option<Tool>,
     /// Probabilistic BLAKE3 instead of full hashing (session override)
     #[arg(long, conflicts_with = "strict")]
     pub sampled: bool,
@@ -47,7 +50,7 @@ pub struct Cli {
 
 // A single command catalogue drives dispatch, binding validation, help and palette.
 pub const COMMANDS: &[(&str, char, &str)] = &[
-    ("scan", 's', "Start hash scan"),
+    ("scan", 's', "Start scan"),
     ("cancel", 'x', "Cancel work"),
     ("settings", 'c', "Directories and scan options"),
     ("profiles", 'r', "Manage profiles"),
@@ -281,6 +284,36 @@ fn session(p: &Profile) -> Profile {
     out
 }
 
+// v1 profiles originally selected the sampled exception with a boolean.
+// Migrate only that key, before normal strict deserialization. Never silently
+// pick a mode when both the old and new representations are present.
+fn parse_settings(raw: &str) -> Result<Settings> {
+    let mut root: toml::Table = toml::from_str(raw)?;
+    fn migrate(profile: &mut toml::Value) -> Result<()> {
+        if let Some(fields) = profile.as_table_mut()
+            && let Some(old) = fields.remove("sampled")
+        {
+            ensure!(
+                !fields.contains_key("tool"),
+                "Use only one of tool and sampled"
+            );
+            let sampled = old.as_bool().context("sampled must be true or false")?;
+            let tool = if sampled { Tool::Sampled } else { Tool::Hash };
+            fields.insert("tool".into(), tool.id().into());
+        }
+        Ok(())
+    }
+    if let Some(last) = root.get_mut("last") {
+        migrate(last)?;
+    }
+    if let Some(profiles) = root.get_mut("profiles").and_then(toml::Value::as_table_mut) {
+        for (_, profile) in profiles.iter_mut() {
+            migrate(profile)?;
+        }
+    }
+    Ok(root.try_into()?)
+}
+
 pub struct Config {
     pub settings: Settings,
     pub current: Profile,
@@ -308,7 +341,7 @@ impl Config {
                 }
                 Err(e) => return Err(e.into()),
             };
-            let s: Settings = toml::from_str(&raw)?;
+            let s = parse_settings(&raw)?;
             s.validate()?;
             Ok((s, Some(raw)))
         };
@@ -348,7 +381,7 @@ impl Config {
         // unrelated CLI roots. A named profile is an explicit choice.
         if args.sampled {
             transient = true;
-            current.sampled = true;
+            current.tool = Tool::Sampled;
             if let Some(n) = args.sample_blocks {
                 current.sample.blocks = n;
             }
@@ -356,11 +389,14 @@ impl Config {
                 current.sample.block_bytes = m;
             }
             current.sample.validate()?;
+        } else if let Some(tool) = args.tool {
+            transient = true;
+            current.tool = tool;
         } else if transient && args.profile.is_none() {
-            current.sampled = false;
+            current.tool = Tool::Hash;
         }
         ensure!(
-            !args.scan || !current.sampled || !(args.strict || settings.strict),
+            current.tool != Tool::Sampled || !(args.strict || args.scan && settings.strict),
             "Strict verification requires full hashing; disable sampling or choose a full-hash profile"
         );
         ensure!(
@@ -474,12 +510,39 @@ mod tests {
     }
 
     #[test]
+    fn migrate_legacy_tool_and_honor_explicit_overrides() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("config.toml");
+        fs::write(
+            &path,
+            "[last]\nsampled=true\n[profiles.old]\nsampled=false\n",
+        )?;
+        let open = |args: &[&str]| Config::open(&Cli::try_parse_from(args)?, path.clone());
+        let mut old = open(&["kijanka"])?;
+        assert_eq!(old.current.tool, Tool::Sampled);
+        assert_eq!(old.settings.profiles["old"].tool, Tool::Hash);
+        old.persist()?;
+        assert_eq!(open(&["kijanka"])?.current.tool, Tool::Sampled);
+        assert_eq!(
+            open(&["kijanka", "--tool", "hash"])?.current.tool,
+            Tool::Hash
+        );
+        assert_eq!(open(&["kijanka", "/new"])?.current.tool, Tool::Hash);
+        assert!(open(&["kijanka", "--tool", "hash", "--sampled"]).is_err());
+        assert!(open(&["kijanka", "--tool", "sampled", "--strict"]).is_err());
+        assert!(open(&["kijanka", "--tool", "missing"]).is_err());
+        fs::write(&path, "[last]\nsampled=true\ntool='hash'\n")?;
+        assert!(open(&["kijanka"])?.warning.unwrap().contains("only one"));
+        Ok(())
+    }
+
+    #[test]
     fn sample_cli_is_explicit_and_bounded() -> Result<()> {
         let d = tempfile::tempdir()?;
         let path = d.path().join("config.toml");
         fs::write(&path, "version=1\n[profiles.old]\ninclude=['/data']\n")?;
         let old = Cli::parse_from(["kijanka", "--profile", "old"]);
-        assert!(!Config::open(&old, path.clone())?.current.sampled);
+        assert_eq!(Config::open(&old, path.clone())?.current.tool, Tool::Hash);
         let sample = Cli::parse_from([
             "kijanka",
             "--profile",
@@ -491,11 +554,11 @@ mod tests {
             "12345",
         ]);
         let mut c = Config::open(&sample, path.clone())?;
-        assert!(c.current.sampled && c.transient);
+        assert!(c.current.tool == Tool::Sampled && c.transient);
         assert_eq!(c.current.sample.blocks, 9);
         assert_eq!(c.current.sample.block_bytes, 12345);
         c.persist()?;
-        assert!(!Config::open(&old, path.clone())?.current.sampled);
+        assert_eq!(Config::open(&old, path.clone())?.current.tool, Tool::Hash);
         assert!(Cli::try_parse_from(["kijanka", "--strict", "--sampled"]).is_err());
         assert!(Cli::try_parse_from(["kijanka", "--sample-blocks", "3"]).is_err());
         let with_size =

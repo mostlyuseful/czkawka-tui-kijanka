@@ -105,14 +105,6 @@ pub enum Focus {
     Results,
     Preview,
 }
-pub const TOOLS: [(&str, &str); 6] = [
-    ("scan", "Hash scan"),
-    ("settings", "Directories"),
-    ("profiles", "Profiles"),
-    ("select", "Selection"),
-    ("actions", "Operations"),
-    ("report", "Report"),
-];
 pub const ROLES: [&str; 3] = ["Include", "Reference", "Exclude"];
 const OPTIONS: [&str; 18] = [
     "Recursive",
@@ -146,25 +138,27 @@ enum Command {
     Workspace(&'static str),
     Preset(usize),
     Custom,
-    Operation(&'static str),
+    Operation(Operation, &'static str),
+    Switch(Tool),
 }
 
 impl Command {
-    fn name(self) -> &'static str {
+    fn name(self) -> String {
         match self {
-            Self::Workspace(id) | Self::Operation(id) => id,
-            Self::Preset(i) => PRESETS[i].0,
-            Self::Custom => "custom",
+            Self::Workspace(id) | Self::Operation(_, id) => id.into(),
+            Self::Switch(tool) => tool.id(),
+            Self::Preset(i) => PRESETS[i].0.into(),
+            Self::Custom => "custom".into(),
         }
     }
 }
 
-const OPERATIONS: &[(&str, &str)] = &[
-    ("move", "Move files"),
-    ("copy", "Copy files"),
-    ("hardlink", "Replace with hardlinks"),
-    ("symlink", "Replace with symlinks"),
-    ("delete", "PERMANENT DELETE"),
+const OPERATIONS: &[(Operation, &str, &str)] = &[
+    (Operation::Transfer, "move", "Move files"),
+    (Operation::Transfer, "copy", "Copy files"),
+    (Operation::Hardlink, "hardlink", "Replace with hardlinks"),
+    (Operation::Symlink, "symlink", "Replace with symlinks"),
+    (Operation::Delete, "delete", "PERMANENT DELETE"),
 ];
 const PRESETS: [(&str, Rule); 10] = [
     ("Keep longest path", Rule::Longest),
@@ -247,7 +241,7 @@ pub struct App {
     pub panels: Vec<Panel>,
     pub editor: Option<Editor>,
     pub focus: Focus,
-    pub tool: usize,
+    pub tool_cursor: usize,
     pub sidebar: bool,
     pub force_sidebar: bool,
     pub force_preview: bool,
@@ -292,7 +286,7 @@ impl App {
             panels: vec![],
             editor: None,
             focus: Focus::Results,
-            tool: 0,
+            tool_cursor: 0,
             sidebar: true,
             force_sidebar: false,
             force_preview: false,
@@ -322,6 +316,7 @@ impl App {
             suggestion: None,
             suggest_at: None,
         };
+        app.sync_tool_cursor();
         if let Some(msg) = &app.config.warning {
             app.report = msg.lines().map(clean).collect();
             app.open(Page::Report);
@@ -374,6 +369,50 @@ impl App {
         self.full = None;
         self.focus = Focus::Results;
         self.refresh_suggestion();
+    }
+    fn sync_tool_cursor(&mut self) {
+        self.tool_cursor = Tool::all()
+            .iter()
+            .position(|t| *t == self.config.current.tool)
+            .unwrap();
+    }
+    fn reset_results(&mut self) {
+        // Dropping pending receivers prevents late filter/rule results from
+        // ever reaching a different tool (even after switching back).
+        self.indexing = None;
+        self.reindex_at = None;
+        self.suggestion = None;
+        self.suggest_at = None;
+        self.draft = None;
+        self.scope = None;
+        self.scanned_profile = None;
+        self.report.clear();
+        self.table = Table::default();
+        self.transfer = Transfer {
+            preserve: true,
+            ..Default::default()
+        };
+        self.sync_tool_cursor();
+    }
+    fn switch_tool(&mut self, tool: Tool) -> Result<()> {
+        ensure!(self.job.is_none(), "Wait for the current job");
+        if tool != self.config.current.tool {
+            ensure!(
+                self.table.selection.marked.is_empty(),
+                "Clear marks before switching tools"
+            );
+            self.config.current.tool = tool;
+            self.reset_results();
+        }
+        if self.page() != Some(Page::Settings) {
+            self.workspace();
+            self.open(Page::Settings);
+        }
+        self.note = match tool {
+            Tool::Sampled => "SAMPLED: differences outside the blocks can be missed".into(),
+            _ => format!("{} · review options before scanning", tool.label()),
+        };
+        Ok(())
     }
     fn ask(&mut self, choice: Confirm) {
         self.confirm = Some(choice);
@@ -487,9 +526,7 @@ impl App {
     fn begin_scan(&mut self) {
         let review = self.preflight.take().expect("reviewed scan roots");
         self.workspace();
-        self.indexing = None;
-        self.reindex_at = None;
-        self.table = Table::default();
+        self.reset_results();
         self.report = review.lines.clone();
         let p = self.config.current.clone();
         self.scanned_profile = Some(p.clone());
@@ -519,7 +556,7 @@ impl App {
         scanned.custom = current.custom.clone();
         scanned.aliases = current.aliases;
         ensure!(
-            &scanned == current,
+            &scanned == current && self.table.data.evidence == scanned.evidence(),
             "Scan settings changed. Restore them or rescan before cleanup."
         );
         let strict = self.config.strict();
@@ -874,13 +911,18 @@ impl App {
             .iter()
             .enumerate()
             .map(|(i, (desc, _))| (Command::Preset(i), format!("Select  {desc}")));
+        let tools = Tool::all()
+            .iter()
+            .map(|&tool| (Command::Switch(tool), format!("Tool    {}", tool.label())));
         let ops = OPERATIONS
             .iter()
-            .map(|&(id, desc)| (Command::Operation(id), format!("Review  {desc}")));
+            .filter(|(op, _, _)| self.config.current.tool.operations().contains(op))
+            .map(|&(op, id, desc)| (Command::Operation(op, id), format!("Review  {desc}")));
         let mut entries: Vec<_> = global
             .chain(rules)
             .chain([(Command::Custom, "Select  Custom Select / Unselect".into())])
             .chain(ops)
+            .chain(tools)
             .filter(|(cmd, desc)| {
                 cmd.name().contains(&needle) || desc.to_lowercase().contains(&needle)
             })
@@ -906,6 +948,16 @@ impl App {
         lines.push("↑↓ / jk navigate · Enter activate · Esc back".into());
         lines
     }
+    // IDs are shared by rendering, help and editing. A hidden setting must
+    // never receive a keystroke meant for another row.
+    fn options(&self) -> &'static [usize] {
+        match self.config.current.tool {
+            Tool::Hash => &[
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+            ],
+            Tool::Sampled => &[0, 1, 2, 3, 5, 6, 7, 8, 9, 11, 13, 14, 15, 16, 17, 18, 19],
+        }
+    }
     pub fn items(&self) -> Vec<String> {
         let p = &self.config.current;
         match self.page().unwrap() {
@@ -920,44 +972,39 @@ impl App {
                     check(p.one_fs).into(),
                     p.min.to_string(),
                     p.max.to_string(),
-                    if p.sampled {
-                        "BLAKE3 (sampled)".into()
-                    } else {
-                        format!("{:?}", p.algorithm)
-                    },
+                    format!("{:?}", p.algorithm),
                     p.extensions.join(","),
                     p.exclude_extensions.join(","),
                     p.exclude_patterns.join(","),
                     check(p.aliases).into(),
                     check(p.cache).into(),
-                    if p.sampled {
-                        "Full mode only".into()
-                    } else {
-                        check(p.prehash).into()
-                    },
+                    check(p.prehash).into(),
                     p.cache_min.to_string(),
                     p.prehash_min.to_string(),
                     p.preferred.as_deref().map(show).unwrap_or_default(),
                     check(self.config.strict()).into(),
-                    check(p.sampled).into(),
+                    check(p.tool == Tool::Sampled).into(),
                     p.sample.blocks.to_string(),
                     p.sample.block_bytes.to_string(),
                 ];
-                lines.extend(
-                    OPTIONS
-                        .iter()
-                        .zip(vals)
-                        .map(|(a, b)| format!("{a:<25} {b}")),
-                );
-                lines.push(format!(
-                    "Preview on next launch    {}",
-                    self.config.settings.protocol
-                ));
-                lines.push("Start scan".into());
+                lines.extend(self.options().iter().map(|&i| match i {
+                    18 => format!(
+                        "Preview on next launch    {}",
+                        self.config.settings.protocol
+                    ),
+                    19 => "Start scan".into(),
+                    _ => format!("{:<25} {}", OPTIONS[i], vals[i]),
+                }));
                 lines
             }
             Page::Profiles => std::iter::once("+ Save current setup as…".into())
-                .chain(self.config.settings.profiles.keys().cloned())
+                .chain(
+                    self.config
+                        .settings
+                        .profiles
+                        .iter()
+                        .map(|(name, profile)| format!("{name} · {}", profile.tool.label())),
+                )
                 .collect(),
             Page::Rules => PRESETS
                 .iter()
@@ -980,15 +1027,12 @@ impl App {
                 ]);
                 lines
             }
-            Page::Actions => [
-                "Trash",
-                "Move / copy…",
-                "Replace with hardlinks",
-                "Replace with symlinks",
-                "PERMANENT DELETE",
-            ]
-            .map(String::from)
-            .to_vec(),
+            Page::Actions => p
+                .tool
+                .operations()
+                .iter()
+                .map(|op| op.label().to_string())
+                .collect(),
             Page::Transfer => {
                 let m = &self.transfer;
                 vec![
@@ -1027,11 +1071,8 @@ impl App {
                         ),
                         format!(
                             "{} {}",
-                            self.table.data.sampling.map_or_else(
-                                || format!("{:?}", self.table.data.algorithm),
-                                |s| s.label()
-                            ),
-                            self.table.data.groups[self.table.row().unwrap().0].hash
+                            self.table.data.evidence.label(),
+                            self.table.data.groups[self.table.row().unwrap().0].key
                         ),
                         format!("Modified {}", crate::ui::time(f)),
                         if f.reference {

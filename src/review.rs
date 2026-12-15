@@ -343,7 +343,7 @@ mod tests {
     fn fixture() -> Results {
         Results {
             groups: vec![Group {
-                hash: "a".into(),
+                key: "a".into(),
                 files: vec![file("/long/path", 2), file("/x", 1), file("/a/b", 3)],
             }],
             ..Results::default()
@@ -393,7 +393,7 @@ mod tests {
     fn scope_hidden_marks_keep_one_and_override() {
         let mut r = fixture();
         r.groups.push(Group {
-            hash: "b".into(),
+            key: "b".into(),
             files: vec![file("/b", 4), file("/c", 5)],
         });
         let initial = paths(&["/a/b", "/c"]);

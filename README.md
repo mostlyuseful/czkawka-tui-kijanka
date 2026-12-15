@@ -23,6 +23,10 @@ ssh -t my-server 'kijanka --profile photos --scan'
 
 Kijanka runs in the foreground. Start it inside `tmux` or `screen` on the host if you want to reconnect. It doesn't persist result sets, marks or pending operations. No graphical desktop, network service or client-side installer is needed. A UTF-8 terminal of at least 80×24 is recommended.
 
+## Choosing a tool
+
+Use **Tab** to focus Tools (even at 80 columns), then **↑/↓** and **Enter** to open setup. **b** toggles the sidebar. You can also type **:hash** or **:sampled** and press Enter, or start with `--tool hash` or `--tool sampled`. Switching tools requires clearing marks and discards results, not files. The new tool never starts automatically unless you pass `--scan` on launch. Profiles save the tool and options; older `sampled = true/false` settings are migrated on save.
+
 ## A first scan
 
 1. In setup (`c`), highlight an include, reference or exclude row. Press **Enter** to type a path (Tab completes) or **b** to browse. In the browser, Enter enters a directory and Space chooses it. On an existing root use **r** to change its role or **d** to remove it from the list. Exclusion wins over reference, which wins over inclusion. When references are set, only groups with both a reference and an ordinary candidate appear. Never remove a reference to work around an access error.
@@ -45,7 +49,7 @@ kijanka --scan --sampled /mnt/video
 kijanka --scan --sampled --sample-blocks 16 --sample-bytes 1M /mnt/video
 ```
 
-Full hashing is the default. Older profiles keep it. New CLI directory lists without a named profile start in full mode unless you pass `--sampled`. As with other options, a saved profile or a restored working setup can already have sampling enabled. Check the **SAMPLED** header. Strict validation requires a full-hash scan; it cannot be combined with sampled verification.
+Full hashing is the default. Older profiles keep it. New CLI directory lists without a named profile start in full mode unless you explicitly choose another tool. As with other options, a saved profile or a restored working setup can already have sampling enabled. Check the **SAMPLED** header. Strict validation requires a full-hash scan; it cannot be combined with sampled verification.
 
 Core finds equal-sized candidates. Kijanka reads the first and last M bytes and one M-byte block in each of N evenly spaced interior sections. A deterministic BLAKE3 random stream seeded by file size and a fixed constant picks the positions. The defaults read at most 18 MiB per file; files at or below that size are read in full. N ranges from 1 to 4096 and M from 1 byte to 64 MiB. Matching size and BLAKE3 sample digest count as a probable duplicate, **not proof of identical files**. Repeating a scan or action check uses exactly the same positions and cannot catch edits outside those blocks.
 

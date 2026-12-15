@@ -1,6 +1,8 @@
 //! Linux file operations. Plans own their evidence, not references into a mutable view.
 mod recycle;
-use crate::model::{Algorithm, Member, Results, Sampling, Stamp, bytes, clean};
+use crate::model::{
+    Algorithm, Evidence, Member, Operation, Results, Sampling, Stamp, bytes, clean,
+};
 use anyhow::{Context, Result, bail, ensure};
 use crossbeam_channel::Sender;
 use czkawka_core::tools::duplicate::{DuplicateEntry, hash_calculation};
@@ -36,6 +38,18 @@ pub enum Action {
         preserve: bool,
         rename: bool,
     },
+}
+
+impl Action {
+    pub fn operation(&self) -> Operation {
+        match self {
+            Self::Trash => Operation::Trash,
+            Self::Delete => Operation::Delete,
+            Self::Hardlink => Operation::Hardlink,
+            Self::Symlink => Operation::Symlink,
+            Self::Transfer { .. } => Operation::Transfer,
+        }
+    }
 }
 
 type Id = (u64, u64);
@@ -340,14 +354,20 @@ pub fn plan(
     strict: bool,
 ) -> Result<Plan> {
     ensure!(!marked.is_empty(), "Mark files first");
-    if let Some(sample) = results.sampling {
-        sample.validate()?;
-        ensure!(!strict, "Strict verification requires a full-hash scan");
-        ensure!(
-            results.algorithm == Algorithm::Blake3,
-            "Unexpected sample algorithm"
-        );
-    }
+    let tool = results.evidence.tool();
+    ensure!(
+        tool.operations().contains(&action.operation()),
+        "Unsupported operation for {}",
+        tool.label()
+    );
+    let (algorithm, sampling) = match results.evidence {
+        Evidence::Hash(algorithm) => (algorithm, None),
+        Evidence::Sampled(sample) => {
+            sample.validate()?;
+            ensure!(!strict, "Strict verification requires a full-hash scan");
+            (Algorithm::Blake3, Some(sample))
+        }
+    };
     let roots = results
         .references
         .iter()
@@ -376,17 +396,17 @@ pub fn plan(
             "{} mark{} (including hidden); {} {:?} checks",
             marked.len(),
             if marked.len() == 1 { "" } else { "s" },
-            if results.sampling.is_some() {
+            if sampling.is_some() {
                 "fresh sampled"
             } else if strict {
                 "strict: repeat"
             } else {
                 "fresh"
             },
-            results.algorithm
+            algorithm
         ),
     ];
-    if let Some(sample) = results.sampling {
+    if let Some(sample) = sampling {
         lines.push(format!(
             "{} · differences outside samples are NOT detected",
             sample.label()
@@ -405,7 +425,7 @@ pub fn plan(
         if selected.is_empty() {
             continue;
         }
-        ensure!(!group.hash.is_empty(), "Missing hash; rescan");
+        ensure!(!group.key.is_empty(), "Missing hash; rescan");
         if let Some(k) = keepers.get(&index) {
             let at = retained
                 .iter()
@@ -461,7 +481,7 @@ pub fn plan(
         }
         groups.push(Batch {
             index,
-            hash: group.hash.clone(),
+            hash: group.key.clone(),
             retained: retained.into_iter().cloned().collect(),
             items,
         });
@@ -483,11 +503,11 @@ pub fn plan(
     Ok(Plan {
         lines: lines.into_iter().map(|line| clean(&line)).collect(),
         all_copies,
-        sampling: results.sampling,
+        sampling,
         risk_accepted: false,
         strict,
         action,
-        algorithm: results.algorithm,
+        algorithm,
         roots,
         groups,
     })
@@ -1095,7 +1115,7 @@ mod tests {
             )
             .unwrap();
             let results = Results {
-                groups: vec![Group { hash, files }],
+                groups: vec![Group { key: hash, files }],
                 references: vec![parent(&paths[2]).into()],
                 ..Default::default()
             };
@@ -1237,7 +1257,7 @@ mod tests {
     #[test]
     fn crc_collision_cannot_authorize_deletion() {
         let mut f = Fixture::new();
-        f.results.algorithm = Algorithm::Crc32;
+        f.results.evidence = Evidence::Hash(Algorithm::Crc32);
         let group = &mut f.results.groups[0];
         for (i, m) in group.files.iter_mut().enumerate() {
             fs::write(&m.path, if i == 0 { b"plumless" } else { b"buckeroo" }).unwrap();
@@ -1249,9 +1269,9 @@ mod tests {
             )
             .unwrap();
             if i == 0 {
-                group.hash = crc;
+                group.key = crc;
             } else {
-                assert_eq!(crc, group.hash);
+                assert_eq!(crc, group.key);
             }
         }
         assert!(run(f.plan(Action::Delete, 1))[0].contains("Blake3 mismatch"));
