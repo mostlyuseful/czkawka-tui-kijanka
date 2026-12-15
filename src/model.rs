@@ -17,6 +17,8 @@ pub enum Tool {
     #[default]
     Hash,
     Sampled,
+    Name,
+    Size,
     EmptyFiles,
     EmptyFolders,
     BigFiles,
@@ -37,6 +39,8 @@ impl Tool {
         match self {
             Self::Hash => "Hash",
             Self::Sampled => "SAMPLED",
+            Self::Name => "Name match",
+            Self::Size => "Size only",
             Self::EmptyFiles => "Empty files",
             Self::EmptyFolders => "Empty folders",
             Self::BigFiles => "Big files",
@@ -46,7 +50,11 @@ impl Tool {
     }
 
     pub fn grouped(self) -> bool {
-        matches!(self, Self::Hash | Self::Sampled)
+        matches!(self, Self::Hash | Self::Sampled | Self::Name | Self::Size)
+    }
+
+    pub fn metadata_match(self) -> bool {
+        matches!(self, Self::Name | Self::Size)
     }
 
     pub fn extensions(self) -> bool {
@@ -57,7 +65,9 @@ impl Tool {
         use Operation::*;
         match self {
             Self::Hash | Self::Sampled => &[Trash, Transfer, Hardlink, Symlink, Delete],
-            Self::EmptyFiles | Self::BigFiles | Self::Temporary => &[Trash, Transfer, Delete],
+            Self::Name | Self::Size | Self::EmptyFiles | Self::BigFiles | Self::Temporary => {
+                &[Trash, Transfer, Delete]
+            }
             Self::EmptyFolders | Self::InvalidSymlinks => &[Trash, Delete],
         }
     }
@@ -150,6 +160,8 @@ pub struct Profile {
     pub algorithm: Algorithm,
     pub tool: Tool,
     pub filesystem: Filesystem,
+    pub case_sensitive_names: bool,
+    pub match_size_with_name: bool,
     pub sample: Sampling,
     pub extensions: Vec<String>,
     pub exclude_extensions: Vec<String>,
@@ -175,6 +187,8 @@ impl Default for Profile {
             algorithm: Algorithm::Blake3,
             tool: Tool::Hash,
             filesystem: Filesystem::default(),
+            case_sensitive_names: false,
+            match_size_with_name: false,
             sample: Sampling::default(),
             extensions: vec![],
             exclude_extensions: vec![],
@@ -279,8 +293,19 @@ pub struct Group {
 pub enum Evidence {
     Hash(Algorithm),
     Sampled(Sampling),
-    EmptyFiles { nulls: bool, non_graphic: bool },
-    BigFiles { smallest: bool, limit: usize },
+    Name {
+        case_sensitive: bool,
+        with_size: bool,
+    },
+    Size,
+    EmptyFiles {
+        nulls: bool,
+        non_graphic: bool,
+    },
+    BigFiles {
+        smallest: bool,
+        limit: usize,
+    },
     Temporary,
     EmptyFolders,
     InvalidSymlinks,
@@ -297,6 +322,11 @@ impl Profile {
         match self.tool {
             Tool::Hash => Evidence::Hash(self.algorithm),
             Tool::Sampled => Evidence::Sampled(self.sample),
+            Tool::Name => Evidence::Name {
+                case_sensitive: self.case_sensitive_names,
+                with_size: self.match_size_with_name,
+            },
+            Tool::Size => Evidence::Size,
             Tool::EmptyFiles => Evidence::EmptyFiles {
                 nulls: self.filesystem.nulls,
                 non_graphic: self.filesystem.non_graphic,
@@ -317,6 +347,8 @@ impl Evidence {
         match self {
             Self::Hash(_) => Tool::Hash,
             Self::Sampled(_) => Tool::Sampled,
+            Self::Name { .. } => Tool::Name,
+            Self::Size => Tool::Size,
             Self::EmptyFiles { .. } => Tool::EmptyFiles,
             Self::BigFiles { .. } => Tool::BigFiles,
             Self::EmptyFolders => Tool::EmptyFolders,
@@ -329,6 +361,19 @@ impl Evidence {
         match self {
             Self::Hash(algorithm) => format!("{algorithm:?}"),
             Self::Sampled(sample) => sample.label(),
+            Self::Name {
+                case_sensitive,
+                with_size,
+            } => format!(
+                "Name{} · {} · UNVERIFIED",
+                if with_size { " + size" } else { "" },
+                if case_sensitive {
+                    "case sensitive"
+                } else {
+                    "ignore case"
+                }
+            ),
+            Self::Size => "Size only · UNVERIFIED".into(),
             Self::BigFiles { smallest, limit } => format!(
                 "{limit} {} files",
                 if smallest { "smallest" } else { "largest" }

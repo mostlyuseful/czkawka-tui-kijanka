@@ -17,7 +17,9 @@ finish() {
 }
 trap finish EXIT
 begin() {
-    tm new-session -d -x 80 -y 24 -s fixture "$bin" --scan --protocol text --tool "$1" "$base/data" --reference "$base/ref"
+    local tool=$1
+    shift
+    tm new-session -d -x 80 -y 24 -s fixture "$bin" --scan --protocol text --tool "$tool" "$base/data" --reference "$base/ref" "$@"
 }
 screen() { tm capture-pane -pt fixture; }
 expect() {

@@ -353,6 +353,14 @@ impl App {
                 p.filesystem.non_graphic = !p.filesystem.non_graphic;
                 return Ok(());
             }
+            25 => {
+                p.case_sensitive_names = !p.case_sensitive_names;
+                return Ok(());
+            }
+            26 => {
+                p.match_size_with_name = !p.match_size_with_name;
+                return Ok(());
+            }
             _ => bail!("Unknown option"),
         };
         self.edit(
@@ -536,7 +544,7 @@ impl App {
                     self.refresh_suggestion();
                 }
                 Key::Char(c)
-                    if self.config.current.tool.grouped()
+                    if self.command_available("selection_override")
                         && c == bindings.key("selection_override") =>
                 {
                     if self.protect {

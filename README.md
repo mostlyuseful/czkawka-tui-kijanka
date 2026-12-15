@@ -41,6 +41,12 @@ Choose a tool in the sidebar, enter its ID in the palette, or pass it to `--tool
 
 Trash and permanent deletion are available for these five tools. Regular files can also be moved or copied. Changes to reviewed identity or metadata require a new scan. No automatic cleanup or permanent fallback.
 
+## Name and size candidates
+
+`--tool name` compares basenames including extensions. Toggle case sensitivity and optionally require equal byte length too. `--tool size` uses length **only**, not sampled content. These searches do not read file contents or consult hash caches. Ambiguous non-UTF-8 names are skipped in name mode with a warning.
+
+**UNVERIFIED** groups are candidates, not duplicates. Retain at least one original. Before trash, deletion, move or copy, Kijanka reads **every member** of the marked group and requires full BLAKE3 agreement. A difference skips the group before the first change. No link replacement or sampled exception is available here. Estimates describe selected bytes, not confirmed savings.
+
 ## A first duplicate scan
 
 1. In setup (`c`), highlight an include, reference or exclude row. Press **Enter** to type a path (Tab completes) or **b** to browse. In the browser, Enter enters a directory and Space chooses it. On an existing root use **r** to change its role or **d** to remove it from the list. Exclusion wins over reference, which wins over inclusion. When references are set, only groups with both a reference and an ordinary candidate appear. Never remove a reference to work around an access error.

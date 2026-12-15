@@ -49,6 +49,8 @@ impl App {
             "Comma-separated suffixes, matched literally at the end of the name. ASCII case is ignored. Example: .tmp,~,thumbs.db",
             "Include nonempty files made entirely of NUL bytes. These are not zero-byte files.",
             "Include nonempty files without printable ASCII other than spaces. Warning: this can include real non-ASCII text!",
+            "Match the full filename including extension. Default: ignore case. Name matches do not establish equal content.",
+            "Group by both filename and byte length. Default: name alone. All members must pass full BLAKE3 verification before cleanup.",
         ];
         let title = match i {
             18 => "Preview",

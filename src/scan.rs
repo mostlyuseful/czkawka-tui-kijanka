@@ -600,7 +600,9 @@ pub fn run_reviewed(
     }
     let mut core = DuplicateFinder::new(DuplicateFinderParameters::new(
         match profile.tool {
-            Tool::Sampled => CheckingMethod::Size,
+            Tool::Size | Tool::Sampled => CheckingMethod::Size,
+            Tool::Name if profile.match_size_with_name => CheckingMethod::SizeName,
+            Tool::Name => CheckingMethod::Name,
             Tool::Hash => CheckingMethod::Hash,
             _ => bail!("Not a duplicate search"),
         },
@@ -608,7 +610,7 @@ pub fn run_reviewed(
         cache && profile.prehash,
         profile.cache_min,
         profile.prehash_min,
-        false,
+        profile.case_sensitive_names,
     ));
     configure(&mut core, profile, &included, &excluded, cache)?;
     search(&mut core, &stop, &progress, &mut result, started)?;
@@ -616,7 +618,11 @@ pub fn run_reviewed(
     // both roles, then discards *all but one* reference. Apply that predicate
     // to the unprojected Core groups instead, retaining every protected alias.
     let candidates: Vec<_> = match result.evidence {
-        Evidence::Sampled(_) => core.get_files_sorted_by_size().values().collect(),
+        Evidence::Size | Evidence::Sampled(_) => core.get_files_sorted_by_size().values().collect(),
+        Evidence::Name {
+            with_size: true, ..
+        } => core.get_files_sorted_by_size_name().values().collect(),
+        Evidence::Name { .. } => core.get_files_sorted_by_names().values().collect(),
         Evidence::Hash(_) => core.get_files_sorted_by_hash().values().flatten().collect(),
         _ => bail!("Unexpected duplicate evidence"),
     };
@@ -657,6 +663,13 @@ pub fn run_reviewed(
                         "Unexpected Core path: {}",
                         show(&entry.path)
                     );
+                    if profile.tool == Tool::Name
+                        && entry.path.file_name().and_then(|n| n.to_str()).is_none()
+                    {
+                        return Ok(Err(anyhow::anyhow!(
+                            "ambiguous non-UTF-8 name; Core uses lossy comparison"
+                        )));
+                    }
                     Ok(member(entry, &result.references))
                 })
                 .collect::<Result<Vec<_>>>()
@@ -742,7 +755,12 @@ pub fn run_reviewed(
                 }
             }
         } else {
-            result.groups.push(Group { key: hash, files });
+            let key = match result.evidence {
+                Evidence::Name { .. } => show(files[0].path.file_name().unwrap().as_ref()),
+                Evidence::Size => format!("{} bytes", files[0].stamp.size),
+                _ => hash,
+            };
+            result.groups.push(Group { key, files });
         }
     }
     if profile.tool == Tool::Sampled {

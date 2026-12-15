@@ -186,13 +186,22 @@ fn table(f: &mut Frame, app: &mut App, r: Rect) {
             line(f, rect, format!("{prefix}{dir}"), style);
         } else {
             let arrow = if t.folded.contains(&g) { "▸" } else { "▾" };
-            let text = format!(
-                "{arrow} #{}  {} copies · {} each · ~{}",
-                g + 1,
-                t.index.counts[g],
-                bytes(group.files[0].stamp.size),
-                bytes(t.index.potential[g])
-            );
+            let text = if t.data.evidence.tool().metadata_match() {
+                format!(
+                    "{arrow} #{}  {} candidates · UNVERIFIED · {}",
+                    g + 1,
+                    t.index.counts[g],
+                    group.key
+                )
+            } else {
+                format!(
+                    "{arrow} #{}  {} copies · {} each · ~{}",
+                    g + 1,
+                    t.index.counts[g],
+                    bytes(group.files[0].stamp.size),
+                    bytes(t.index.potential[g])
+                )
+            };
             line(
                 f,
                 rect,
@@ -237,7 +246,7 @@ fn workspace(f: &mut Frame, app: &mut App, preview: &mut Preview, area: Rect) {
         } else {
             ""
         },
-        if app.config.current.tool == Tool::Hash && app.config.strict() {
+        if app.config.current.tool.grouped() && app.config.strict() {
             " · strict"
         } else {
             ""
@@ -316,6 +325,14 @@ fn panel(f: &mut Frame, app: &mut App, area: Rect) -> String {
                 key("selection_apply")
             );
             ("Custom · KB & local time", contextual.as_str())
+        }
+        Page::Rules | Page::Custom if !app.command_available("selection_override") => {
+            contextual = format!(
+                "Enter open/edit · Space toggle · {} scope · {} apply · Esc",
+                key("selection_scope"),
+                key("selection_apply")
+            );
+            ("Selection · keep one required", contextual.as_str())
         }
         Page::Rules => ("Bulk selection · keep = mark all but one", {
             contextual = format!(

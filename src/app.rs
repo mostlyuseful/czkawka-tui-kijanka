@@ -132,6 +132,8 @@ const OPTIONS: &[&str] = &[
     "Temporary suffixes",
     "Also NUL-filled files",
     "Also non-graphic bytes",
+    "Case-sensitive names",
+    "Also require same size",
 ];
 const CRITERIA: [&str; 5] = [
     "Full path  *backup*",
@@ -858,8 +860,10 @@ impl App {
     pub fn command_available(&self, id: &str) -> bool {
         let tool = self.config.current.tool;
         match id {
-            "keeper" | "aliases" | "groups" | "next" | "previous" | "selection_scope"
-            | "selection_override" => tool.grouped(),
+            "keeper" | "aliases" | "groups" | "next" | "previous" | "selection_scope" => {
+                tool.grouped()
+            }
+            "selection_override" => matches!(tool, Tool::Hash | Tool::Sampled),
             "trash" => tool.operations().contains(&Operation::Trash),
             "preview" | "image" => !matches!(tool, Tool::InvalidSymlinks | Tool::EmptyFolders),
             _ => true,
@@ -1004,6 +1008,8 @@ impl App {
                 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
             ],
             Tool::Sampled => &[0, 1, 2, 3, 5, 6, 7, 8, 9, 11, 13, 14, 15, 16, 17, 18, 19],
+            Tool::Name => &[0, 1, 2, 3, 5, 6, 7, 8, 25, 26, 13, 14, 18, 19],
+            Tool::Size => &[0, 1, 2, 3, 5, 6, 7, 8, 13, 14, 18, 19],
             Tool::EmptyFiles => &[0, 1, 5, 6, 7, 23, 24, 18, 19],
             Tool::BigFiles => &[0, 1, 5, 6, 7, 20, 21, 18, 19],
             Tool::Temporary => &[0, 1, 7, 22, 18, 19],
@@ -1046,6 +1052,8 @@ impl App {
                     p.filesystem.suffixes.join(","),
                     check(p.filesystem.nulls).into(),
                     check(p.filesystem.non_graphic).into(),
+                    check(p.case_sensitive_names).into(),
+                    check(p.match_size_with_name).into(),
                 ];
                 lines.extend(self.options().iter().map(|&i| match i {
                     19 => "Start scan".into(),
@@ -1054,13 +1062,16 @@ impl App {
                 lines
             }
             Page::Profiles => std::iter::once("+ Save current setup as…".into())
-                .chain(
-                    self.config
-                        .settings
-                        .profiles
-                        .iter()
-                        .map(|(name, profile)| format!("{name} · {}", profile.tool.label())),
-                )
+                .chain(self.config.settings.profiles.iter().map(|(name, profile)| {
+                    format!(
+                        "{name} · {}",
+                        if profile.tool.metadata_match() {
+                            profile.evidence().label()
+                        } else {
+                            profile.tool.label().into()
+                        }
+                    )
+                }))
                 .collect(),
             Page::Rules => self
                 .presets()

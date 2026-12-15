@@ -63,7 +63,9 @@ impl Index {
             index.counts.push(ids.len());
             // The common case needs no second path set or per-inode map.
             // Fall back to the full accounting for aliases or external links.
-            let potential = if !grouped {
+            let potential = if data.evidence.tool().metadata_match() {
+                review::potential(group)
+            } else if !grouped {
                 0
             } else if ids.len() == files.len() && files.iter().all(|f| f.stamp.links == 1) {
                 let candidates = files.iter().filter(|f| !f.reference).count();
@@ -116,7 +118,12 @@ impl Index {
         index.ordered.sort_by_key(|(g, _)| {
             (
                 Reverse(match q.groups {
-                    1 => data.groups[*g].files[0].stamp.size,
+                    1 => data.groups[*g]
+                        .files
+                        .iter()
+                        .map(|m| m.stamp.size)
+                        .max()
+                        .unwrap(),
                     2 => index.counts[*g] as u64,
                     _ => index.potential[*g],
                 }),

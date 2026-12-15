@@ -410,6 +410,16 @@ pub fn plan(
             algorithm
         ),
     ];
+    if tool.metadata_match() {
+        lines.insert(
+            1,
+            format!("{} · NOT proof of equal content", results.evidence.label()),
+        );
+        lines.insert(
+            2,
+            "All members must match by fresh full BLAKE3 or the group is skipped.".into(),
+        );
+    }
     if !tool.grouped() {
         lines[1] = format!(
             "{} · {} marked (including hidden) · recheck identity",
@@ -455,6 +465,25 @@ pub fn plan(
                 index + 1
             );
             retained.sort_by_key(|f| (!f.reference, &f.path));
+        }
+        if tool.metadata_match() {
+            ensure!(
+                !retained.is_empty(),
+                "Keep at least one original for unverified matches"
+            );
+            lines.push(format!("Match: {}", group.key));
+            for f in &group.files {
+                lines.push(format!(
+                    "{} {} bytes {:?}",
+                    if marked.contains(&f.path) {
+                        "Marked"
+                    } else {
+                        "Retain"
+                    },
+                    f.stamp.size,
+                    f.path
+                ));
+            }
         }
         if tool.grouped() {
             lines.push(format!(
@@ -643,6 +672,14 @@ impl Worker {
             checked.check()?;
             return Ok(checked);
         }
+        let metadata_match = self.evidence.tool().metadata_match();
+        if metadata_match {
+            ensure!(
+                stamp.mtime == expected.mtime
+                    && (stamp.ctime == expected.ctime || self.links.contains_key(&stamp.id)),
+                "metadata match changed; review again"
+            );
+        }
         // Core only pairs cached hashes with whole-second mtimes. A stamp
         // becomes trustworthy after the first fresh read within THIS group.
         // Strict mode also re-reads unchanged keepers for each target.
@@ -660,7 +697,7 @@ impl Worker {
                 None => digest(&file, self.algorithm, &self.stop)?,
             };
             ensure!(
-                actual == hash,
+                metadata_match || actual == hash,
                 "content hash mismatch; rescan without cache"
             );
             let strong = if self.algorithm == Algorithm::Blake3 {
@@ -671,7 +708,7 @@ impl Worker {
             if let Some((_, other)) = self.verified.values().next() {
                 ensure!(
                     &strong == other,
-                    "Blake3 mismatch: possible weak hash collision"
+                    "Blake3 mismatch: different contents or weak hash collision"
                 );
             }
             ensure!(
@@ -1051,14 +1088,17 @@ pub fn execute_with_updates(plan: Plan, stop: Stop, progress: Sender<String>) ->
     let mut started = 0;
     for batch in &plan.groups {
         worker.verified.clear();
-        // With no keeper, establish equivalence before the first removal.
+        // No scan digest for name/size groups: establish full equivalence of
+        // every member before touching even the first path in that group.
         if plan.evidence.tool().grouped()
-            && batch.retained.is_empty()
+            && (batch.retained.is_empty() || plan.evidence.tool().metadata_match())
             && !worker.stop.load(Ordering::Relaxed)
             && let Err(e) = batch
                 .items
                 .iter()
-                .try_for_each(|i| worker.validate(&i.source, &batch.hash).map(drop))
+                .map(|i| &i.source)
+                .chain(&batch.retained)
+                .try_for_each(|f| worker.validate(f, &batch.hash).map(drop))
         {
             for i in &batch.items {
                 report.push(clean(&format!(
