@@ -92,6 +92,7 @@ enum Confirm {
     Overwrite(String),
     All,
     SampleRisk,
+    MediaRisk,
     Override,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +151,41 @@ const OPTIONS: &[&str] = &[
     "Restrict punctuation",
     "Allowed punctuation",
     "Collapse repeated marks",
+    "Image hash",
+    "Resize filter",
+    "Hash size",
+    "Maximum distance",
+    "Geometry",
+    "Skip equal sizes",
+    "Skip equal resolutions",
+    "Match by audio",
+    "Visual tolerance",
+    "Skip opening (s)",
+    "Window seconds",
+    "Window count",
+    "Detect borders",
+    "Duration tolerance %",
+    "Matching windows %",
+    "Subclip coverage %",
+    "Skip equal sizes",
+    "Skip equal resolutions",
+    "Audio coverage %",
+    "Audio length ratio %",
+    "Minimum audio (s)",
+    "Audio score × 100",
+    "Contact sheet frames",
+    "Single-frame offset %",
+    "Match by content",
+    "Title",
+    "Artist",
+    "Year",
+    "Length",
+    "Genre",
+    "Bitrate",
+    "Approximate tags",
+    "Filter by title",
+    "Min segment × 100",
+    "Max score × 100",
 ];
 const CRITERIA: [&str; 5] = [
     "Full path  *backup*",
@@ -448,6 +484,7 @@ impl App {
         match self.confirm {
             Some(Confirm::All) => 'A',
             Some(Confirm::SampleRisk) => 'R',
+            Some(Confirm::MediaRisk) => 'U',
             _ => 'Y',
         }
     }
@@ -455,6 +492,9 @@ impl App {
         match self.confirm.as_ref().unwrap() {
             Confirm::SampleRisk => {
                 "Samples can miss differences. You may lose unique files.".into()
+            }
+            Confirm::MediaRisk => {
+                "Similar media can be unique. This is NOT a duplicate check.".into()
             }
             Confirm::Scan => "Discard marked files and start a new scan?".into(),
             Confirm::Quit => "Cancel active work and quit when safe?".into(),
@@ -480,6 +520,10 @@ impl App {
             }
             Confirm::Scan => self.begin_scan(),
             Confirm::All => self.execute(),
+            Confirm::MediaRisk => {
+                self.plan.as_mut().unwrap().accept_media_risk();
+                self.confirm_last_copy();
+            }
             Confirm::SampleRisk => {
                 self.plan.as_mut().unwrap().accept_sample_risk();
                 self.confirm_last_copy();
@@ -646,6 +690,8 @@ impl App {
                         "Scan complete · {count} item{}",
                         if count == 1 { "" } else { "s" }
                     )
+                } else if table.rows.is_empty() && table.data.evidence.tool().media() {
+                    "No similar groups found".into()
                 } else if table.rows.is_empty() {
                     "No duplicates found".into()
                 } else {
@@ -882,7 +928,10 @@ impl App {
             }
             "selection_override" => matches!(tool, Tool::Hash | Tool::Sampled),
             "trash" => tool.operations().contains(&Operation::Trash),
-            "preview" | "image" => !matches!(tool, Tool::InvalidSymlinks | Tool::EmptyFolders),
+            "preview" | "image" => !matches!(
+                tool,
+                Tool::InvalidSymlinks | Tool::EmptyFolders | Tool::SameMusic
+            ),
             _ => true,
         }
     }
@@ -1034,6 +1083,16 @@ impl App {
             Tool::InvalidSymlinks => &[0, 1, 5, 6, 7, 19],
             Tool::BrokenFiles => &[0, 1, 2, 3, 5, 6, 7, 27, 28, 29, 30, 31, 32, 33, 34, 18, 19],
             Tool::BadExtensions => &[0, 1, 2, 3, 5, 6, 7, 35, 18, 19],
+            Tool::SimilarImages => &[
+                0, 1, 2, 3, 5, 6, 7, 8, 9, 13, 43, 44, 45, 46, 47, 48, 49, 18, 19,
+            ],
+            Tool::SimilarVideos => &[
+                0, 1, 2, 3, 5, 6, 7, 8, 9, 13, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,
+                63, 64, 65, 66, 18, 19,
+            ],
+            Tool::SameMusic => &[
+                0, 1, 2, 3, 5, 6, 7, 8, 9, 13, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 19,
+            ],
             Tool::BadNames => &[0, 1, 2, 3, 5, 6, 7, 36, 37, 38, 39, 40, 41, 42, 18, 19],
         }
     }
@@ -1090,8 +1149,53 @@ impl App {
                     check(p.inspection.restrict).into(),
                     p.inspection.allowed.clone(),
                     check(p.inspection.repeated).into(),
+                    [
+                        "Gradient",
+                        "Mean",
+                        "Blockhash",
+                        "VertGradient",
+                        "DoubleGradient",
+                        "Median",
+                    ][p.image.algorithm]
+                        .into(),
+                    ["Lanczos3", "Nearest", "Triangle", "Gaussian", "CatmullRom"][p.image.filter]
+                        .into(),
+                    ["8", "16", "32", "64"][p.image.size].into(),
+                    p.image.difference.to_string(),
+                    ["Off", "MirrorFlip", "MirrorFlipRotate90"][p.image.geometry].into(),
+                    check(p.image.exclude_size).into(),
+                    check(p.image.exclude_resolution).into(),
+                    check(p.video.audio).into(),
+                    p.video.tolerance.to_string(),
+                    p.video.skip.to_string(),
+                    p.video.seconds.to_string(),
+                    p.video.windows.to_string(),
+                    check(p.video.crop).into(),
+                    p.video.duration_pct.to_string(),
+                    p.video.window_pct.to_string(),
+                    p.video.subclip_pct.to_string(),
+                    check(p.video.exclude_size).into(),
+                    check(p.video.exclude_resolution).into(),
+                    p.video.coverage.to_string(),
+                    p.video.ratio.to_string(),
+                    p.video.minimum.to_string(),
+                    p.video.difference.to_string(),
+                    p.video.tiles.to_string(),
+                    p.video.percent.to_string(),
+                    check(p.music.audio).into(),
+                    check(p.music.title).into(),
+                    check(p.music.artist).into(),
+                    check(p.music.year).into(),
+                    check(p.music.length).into(),
+                    check(p.music.genre).into(),
+                    check(p.music.bitrate).into(),
+                    check(p.music.approximate).into(),
+                    check(p.music.similar_titles).into(),
+                    p.music.segment.to_string(),
+                    p.music.difference.to_string(),
                 ];
                 lines.extend(self.options().iter().map(|&i| match i {
+                    9 if p.tool.media() => format!("{:<25} {}", "Core media cache", vals[i]),
                     19 => "Start scan".into(),
                     _ => format!("{:<25} {}", OPTIONS[i], vals[i]),
                 }));
@@ -1178,6 +1282,12 @@ impl App {
                             self.table.data.evidence.label(),
                             self.table.data.groups[self.table.row().unwrap().0].key
                         ),
+                        self.table
+                            .data
+                            .details
+                            .get(&f.path)
+                            .cloned()
+                            .unwrap_or_default(),
                         format!("Modified {}", crate::ui::time(f)),
                         if f.reference {
                             "Protected reference".into()

@@ -179,6 +179,9 @@ impl Settings {
             .chain([("last", &self.last)])
         {
             valid_name(name)?;
+            p.image.validate()?;
+            p.video.validate()?;
+            p.music.validate()?;
             p.filesystem
                 .validate()
                 .with_context(|| format!("{name}.filesystem"))?;

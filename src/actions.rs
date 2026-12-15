@@ -73,12 +73,24 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn requires_media_consent(&self) -> bool {
+        self.evidence.tool().media() && !self.risk_accepted
+    }
+
+    pub fn accept_media_risk(&mut self) {
+        if self.evidence.tool().media() {
+            self.risk_accepted = true;
+        }
+    }
+
     pub fn requires_sample_consent(&self) -> bool {
         self.sampling.is_some() && !self.risk_accepted
     }
     /// Only call after a separate risk prompt for this frozen plan.
     pub fn accept_sample_risk(&mut self) {
-        self.risk_accepted = true;
+        if self.sampling.is_some() {
+            self.risk_accepted = true;
+        }
     }
 }
 
@@ -440,6 +452,14 @@ pub fn plan(
             "All members must match by fresh full BLAKE3 or the group is skipped.".into(),
         );
     }
+    if tool.media() {
+        lines[1] = format!(
+            "{} · {} marks including hidden",
+            results.evidence.label(),
+            marked.len()
+        );
+        lines.push("Individual media may be UNIQUE. No content equality claimed.".into());
+    }
     if !tool.grouped() {
         lines[1] = format!(
             "{} · {} marked (including hidden) · recheck identity",
@@ -486,7 +506,7 @@ pub fn plan(
             );
             retained.sort_by_key(|f| (!f.reference, &f.path));
         }
-        if tool.metadata_match() {
+        if tool.media() || tool.metadata_match() {
             ensure!(
                 !retained.is_empty(),
                 "Keep at least one original for unverified matches"
@@ -681,7 +701,7 @@ impl Worker {
                 && stamp.links == *self.links.get(&stamp.id).unwrap_or(&expected.links),
             "identity, type, size or link count changed; review again"
         );
-        if !self.evidence.tool().grouped() {
+        if self.evidence.tool().media() || !self.evidence.tool().grouped() {
             ensure!(stamp == *expected, "item changed; review again");
             let checked = Checked {
                 path,
@@ -689,6 +709,11 @@ impl Worker {
                 dir,
                 stamp,
             };
+            if self.strict && self.evidence.tool().media() {
+                // Strict review reads each individual in full, but never
+                // compares hashes between merely similar items.
+                let _ = digest(&checked.file, Algorithm::Blake3, &self.stop)?;
+            }
             self.check_regular(&checked)?;
             checked.check()?;
             return Ok(checked);
@@ -891,8 +916,10 @@ impl Worker {
             .tempfile_in(fdpath(&fd))?;
         // A sample cannot verify a copy. Hash the bytes already passing through
         // this loop, without a second full read of the source or its keeper.
-        let mut copied =
-            (self.sampling.is_some() || !self.evidence.tool().grouped()).then(blake3::Hasher::new);
+        let mut copied = (self.sampling.is_some()
+            || self.evidence.tool().media()
+            || !self.evidence.tool().grouped())
+        .then(blake3::Hasher::new);
         let mut buf = vec![0; 128 * 1024];
         loop {
             running(&self.stop)?;
@@ -1108,6 +1135,10 @@ pub fn execute(plan: Plan, stop: Stop, progress: Sender<String>) -> Vec<String> 
 pub fn execute_with_updates(plan: Plan, stop: Stop, progress: Sender<String>) -> Execution {
     let mut result = Execution::default();
     let report = &mut result.lines;
+    if plan.requires_media_consent() {
+        report.push("Cancelled: unique-media risk was not accepted".into());
+        return result;
+    }
     if plan.requires_sample_consent() {
         report.push("Cancelled: sampled match risk was not accepted".into());
         return result;

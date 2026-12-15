@@ -156,6 +156,20 @@ fn table(f: &mut Frame, app: &mut App, r: Rect) {
             } else {
                 Style::default()
             };
+            if let Some(info) = t.data.details.get(p) {
+                let w = (inner.width as usize / 4).clamp(10, 36);
+                line(
+                    f,
+                    rect,
+                    format!(
+                        " {flag} {keeper} {:w$} {:>10}  {info}",
+                        clip(&name, w),
+                        bytes(file.stamp.size)
+                    ),
+                    style,
+                );
+                continue;
+            }
             if !grouped {
                 let w = (inner.width as usize / 3).clamp(10, 48);
                 line(
@@ -186,7 +200,14 @@ fn table(f: &mut Frame, app: &mut App, r: Rect) {
             line(f, rect, format!("{prefix}{dir}"), style);
         } else {
             let arrow = if t.folded.contains(&g) { "▸" } else { "▾" };
-            let text = if t.data.evidence.tool().metadata_match() {
+            let text = if t.data.evidence.tool().media() {
+                format!(
+                    "{arrow} #{}  SIMILAR · {} · {}",
+                    g + 1,
+                    t.index.counts[g],
+                    group.key
+                )
+            } else if t.data.evidence.tool().metadata_match() {
                 format!(
                     "{arrow} #{}  {} candidates · UNVERIFIED · {}",
                     g + 1,
@@ -215,9 +236,47 @@ fn table(f: &mut Frame, app: &mut App, r: Rect) {
         }
     }
 }
+fn draw_preview(f: &mut Frame, app: &App, preview: &mut Preview, area: Rect, full: bool) {
+    let t = &app.table;
+    if full
+        && let Evidence::Images(_) = t.data.evidence
+        && let Some(Row(g, Some(i))) = t.row()
+    {
+        let files = &t.data.groups[g].files;
+        let current = &files[i];
+        if let Some(peer) = files
+            .iter()
+            .filter(|p| p.stamp.id != current.stamp.id)
+            .min_by_key(|p| {
+                (
+                    t.selection.keepers.get(&g) != Some(&p.path),
+                    !p.reference,
+                    &p.path,
+                )
+            })
+        {
+            preview.compare(f, area, current, peer);
+            return;
+        }
+    }
+    if let Evidence::Videos(s) = t.data.evidence {
+        preview.draw_kind(
+            f,
+            area,
+            t.member(),
+            kijanka::preview::PreviewKind::Video {
+                tiles: s.tiles as u8,
+                percent: s.percent as u8,
+            },
+        );
+    } else {
+        preview.draw(f, area, t.member());
+    }
+}
+
 fn workspace(f: &mut Frame, app: &mut App, preview: &mut Preview, area: Rect) {
     if app.full == Some(Full::Preview) {
-        preview.draw(f, area, app.table.member());
+        draw_preview(f, app, preview, area, true);
         return;
     }
     if app.full == Some(Full::Results) {
@@ -282,7 +341,7 @@ fn workspace(f: &mut Frame, app: &mut App, preview: &mut Preview, area: Rect) {
     }
     table(f, app, list);
     if image {
-        preview.draw(f, pane, app.table.member());
+        draw_preview(f, app, preview, pane, false);
     } else {
         preview.hide();
     }
@@ -393,7 +452,9 @@ fn panel(f: &mut Frame, app: &mut App, area: Rect) -> String {
         Page::Details => ("File details", "←→ horizontal · Esc close"),
         Page::Review => (
             "Review file operations · check all pages",
-            if app.plan.as_ref().unwrap().requires_sample_consent() {
+            if app.plan.as_ref().unwrap().requires_media_consent() {
+                "Y continue to unique-file warning · Esc cancel · arrows scroll"
+            } else if app.plan.as_ref().unwrap().requires_sample_consent() {
                 "Y continue to risk warning · Esc cancel · arrows scroll"
             } else {
                 "Y execute · Esc cancel · ↑↓ scroll · ←→ horizontal"
@@ -401,7 +462,9 @@ fn panel(f: &mut Frame, app: &mut App, area: Rect) -> String {
         ),
         Page::Confirm => (
             "Confirm",
-            if app.confirmation_key() == 'R' {
+            if app.confirmation_key() == 'U' {
+                "U accept unique-file risk · any other key cancels"
+            } else if app.confirmation_key() == 'R' {
                 "R accept sampled-only verification · any other key cancels"
             } else if app.confirmation_key() == 'A' {
                 "A remove all originals · any other key cancels"

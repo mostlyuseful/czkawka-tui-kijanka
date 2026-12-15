@@ -23,6 +23,9 @@ impl App {
             );
         }
         let i = self.options()[pos - 3 - count];
+        if i == 9 && self.config.current.tool.media() {
+            return ("Core media cache","Reuse media fingerprints or tags in Kijanka's cache. Disable to compute fresh matches.".into());
+        }
         let texts = [
             "Search subdirectories too. Default: On.",
             "Skip other filesystems such as mounted archives. Default: Off.",
@@ -67,6 +70,41 @@ impl App {
             "Keep letters, digits and only the extra characters specified below.",
             "Enter allowed extra characters literally, including spaces, not a comma-separated list.",
             "Collapse runs of the same punctuation or space.",
+            "Perceptual hash algorithm; not a file digest.",
+            "Filter for downscaling before hashing.",
+            "Hash width and height in bits. Larger sizes cost more.",
+            "Maximum Hamming distance (0 to 40). Zero is not proof of equal bytes.",
+            "Consider mirrored, flipped and optionally rotated versions.",
+            "Keep one representative per byte length within each match group.",
+            "Keep one image per resolution within each match group.",
+            "Use audio fingerprints instead of visual windows. Requires a decodable audio track.",
+            "0 to 20. Higher accepts more visual differences.",
+            "0 to 300 seconds to skip at the start.",
+            "Each comparison window covers 2 to 60 seconds.",
+            "Compare 1 to 20 portions per video.",
+            "Ignore borders during visual comparison.",
+            "Allowed duration difference for full video matches.",
+            "Minimum percentage of matching visual windows.",
+            "Minimum match fraction for shorter clips.",
+            "Ignore videos of the same byte length within a group.",
+            "Ignore videos of the same dimensions within a group.",
+            "Matched segments must cover this percentage of the shorter track.",
+            "Minimum shorter/longer duration ratio as a percentage.",
+            "Ignore tracks shorter than this many seconds.",
+            "Maximum fingerprint difference in hundredths. 300 means 3.00.",
+            "Decode 2–4 evenly spaced frames on demand, or 1 for a single frame.",
+            "Percentage of the video to seek to for single-frame previews.",
+            "Compare audio fingerprints instead of metadata tags.",
+            "Require equal nonempty title tags in tag mode.",
+            "Require equal nonempty artist tags in tag mode.",
+            "Require equal recording year tags.",
+            "Require equal duration in whole seconds.",
+            "Require equal genre tags.",
+            "Require equal nonzero audio bitrates.",
+            "Simplify track titles and artists for comparison.",
+            "Only compare fingerprints when titles are similar and present.",
+            "Content: matching segment must exceed this duration in hundredths of seconds.",
+            "Content: maximum segment difference in hundredths. Smaller is stricter.",
         ];
         let title = match i {
             18 => "Preview",

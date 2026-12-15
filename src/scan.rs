@@ -1,6 +1,7 @@
 //! Core always traverses. Sampling uses its size candidates, never the full-hash pipeline.
 mod filesystem;
 mod inspection;
+mod media;
 use crate::model::{Evidence, Group, Member, Profile, Results, Stamp, Tool, bytes, clean, show};
 use crate::sampling::Cache;
 use anyhow::{Context, Result, bail, ensure};
@@ -100,12 +101,19 @@ fn cache_dir(profile: &Profile, protected: &[PathBuf]) -> Result<PathBuf> {
         (m.dev(), m.ino()) == *identity,
         "cache directory was replaced"
     );
+    if profile.tool == Tool::SimilarVideos {
+        check_thumbnail_storage(dir, protected)?;
+    }
     if profile.tool == Tool::Sampled {
         return Ok(dir.clone());
     }
     // Core opens these with truncate and follows symlinks. Never let a
     // pre-existing link redirect writes into scanned or protected data.
     let mut names = vec!["cleaning_timestamps.json".to_string()];
+    for name in media::cache_files(profile) {
+        names.push(name.replace(".bin", ".json"));
+        names.push(name);
+    }
     for pre in [false, true] {
         let name = get_duplicate_cache_file(profile.algorithm.into(), pre);
         names.push(name.replace(".bin", ".json"));
@@ -127,6 +135,29 @@ fn cache_dir(profile: &Profile, protected: &[PathBuf]) -> Result<PathBuf> {
         }
     }
     Ok(dir.clone())
+}
+
+// Core refreshes the mtime of existing thumbnail files even when new
+// thumbnail generation is off. Do not let that write follow a link.
+fn check_thumbnail_storage(dir: &Path, protected: &[PathBuf]) -> Result<()> {
+    let path = dir.join(czkawka_core::common::video_utils::VIDEO_THUMBNAILS_SUBFOLDER);
+    crate::actions::check_storage(&path, protected)?;
+    match fs::read_dir(&path) {
+        Ok(entries) => {
+            for entry in entries {
+                let item = entry?;
+                let metadata = fs::symlink_metadata(item.path())?;
+                ensure!(
+                    metadata.is_file() && metadata.nlink() == 1,
+                    "unsafe thumbnail cache entry {}",
+                    show(&item.path())
+                );
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
 }
 
 /// The review includes native identities, not just escaped display paths.
@@ -151,6 +182,9 @@ struct Prepared {
 fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
     p.sample.validate()?;
     p.filesystem.validate()?;
+    p.image.validate()?;
+    p.video.validate()?;
+    p.music.validate()?;
     let recursive = p.recursive || p.tool == Tool::EmptyFolders;
     ensure!(
         p.min >= 1 && p.min <= p.max,
@@ -308,8 +342,9 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
     normalize(&mut refs, true);
     result.references = refs;
     let mut sample_cache = None;
-    let cache = matches!(p.tool, Tool::Hash | Tool::Sampled)
-        && p.cache
+    let video = p.tool == Tool::SimilarVideos;
+    let cache = (p.tool.media() || matches!(p.tool, Tool::Hash | Tool::Sampled))
+        && (p.cache || video)
         && match cache_dir(p, &result.references) {
             Ok(dir) => {
                 ensure!(
@@ -325,7 +360,10 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
                         .push(format!("Exclude   {} (cache)", show(&dir)));
                 }
                 excluded.push(dir);
-                p.tool == Tool::Hash
+                p.tool != Tool::Sampled && p.cache
+            }
+            Err(e) if video => {
+                return Err(e).context("Core needs safe thumbnail storage for video scans");
             }
             Err(e) => {
                 result.warnings.push(clean(&format!(
@@ -592,6 +630,14 @@ pub fn run_reviewed(
         progress: &progress,
         started,
     };
+    if profile.tool.media() {
+        job.compare(&mut result, cache)?;
+        job.check()?;
+        result
+            .timings
+            .push(format!("Scan total: {:.2?}", started.elapsed()));
+        return Ok(result);
+    }
     if !profile.tool.grouped() {
         match profile.tool {
             Tool::BadNames | Tool::BadExtensions | Tool::BrokenFiles => job.inspect(&mut result)?,

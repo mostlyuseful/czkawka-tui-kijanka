@@ -63,7 +63,8 @@ impl Index {
             index.counts.push(ids.len());
             // The common case needs no second path set or per-inode map.
             // Fall back to the full accounting for aliases or external links.
-            let potential = if data.evidence.tool().metadata_match() {
+            let potential = if data.evidence.tool().metadata_match() || data.evidence.tool().media()
+            {
                 review::potential(group)
             } else if !grouped {
                 0
@@ -326,12 +327,13 @@ impl Table {
                 .saturating_add(review::savings(&group, &selection.marked));
             groups.push(group);
         }
-        if !data.findings.is_empty() {
+        if !data.findings.is_empty() || !data.details.is_empty() {
             let paths: HashSet<_> = groups
                 .iter()
                 .flat_map(|g| g.files.iter().map(|f| &f.path))
                 .collect();
             data.findings.retain(|p, _| paths.contains(p));
+            data.details.retain(|p, _| paths.contains(p));
         }
         data.groups = groups;
         self.index = Arc::new(Index::build(data, &self.query));

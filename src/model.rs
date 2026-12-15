@@ -27,6 +27,9 @@ pub enum Tool {
     BrokenFiles,
     BadNames,
     BadExtensions,
+    SimilarImages,
+    SimilarVideos,
+    SameMusic,
 }
 
 impl Tool {
@@ -52,11 +55,21 @@ impl Tool {
             Self::BrokenFiles => "Broken files",
             Self::BadNames => "Bad names",
             Self::BadExtensions => "Bad extensions",
+            Self::SimilarImages => "Similar images",
+            Self::SimilarVideos => "Similar videos",
+            Self::SameMusic => "Same music",
         }
     }
 
     pub fn grouped(self) -> bool {
-        matches!(self, Self::Hash | Self::Sampled | Self::Name | Self::Size)
+        self.media() || matches!(self, Self::Hash | Self::Sampled | Self::Name | Self::Size)
+    }
+
+    pub fn media(self) -> bool {
+        matches!(
+            self,
+            Self::SimilarImages | Self::SimilarVideos | Self::SameMusic
+        )
     }
 
     pub fn metadata_match(self) -> bool {
@@ -75,7 +88,9 @@ impl Tool {
                 &[Trash, Transfer, Delete]
             }
             Self::EmptyFolders | Self::InvalidSymlinks => &[Trash, Delete],
-            Self::BrokenFiles => &[Trash, Transfer, Delete],
+            Self::BrokenFiles | Self::SimilarImages | Self::SimilarVideos | Self::SameMusic => {
+                &[Trash, Transfer, Delete]
+            }
             Self::BadNames | Self::BadExtensions => &[Rename, Trash, Transfer, Delete],
         }
     }
@@ -171,6 +186,9 @@ pub struct Profile {
     pub tool: Tool,
     pub filesystem: Filesystem,
     pub inspection: Inspection,
+    pub image: ImageOptions,
+    pub video: VideoOptions,
+    pub music: MusicOptions,
     pub case_sensitive_names: bool,
     pub match_size_with_name: bool,
     pub sample: Sampling,
@@ -199,6 +217,9 @@ impl Default for Profile {
             tool: Tool::Hash,
             filesystem: Filesystem::default(),
             inspection: Inspection::default(),
+            image: ImageOptions::default(),
+            video: VideoOptions::default(),
+            music: MusicOptions::default(),
             case_sensitive_names: false,
             match_size_with_name: false,
             sample: Sampling::default(),
@@ -215,6 +236,192 @@ impl Default for Profile {
         }
     }
 }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImageOptions {
+    pub algorithm: usize,
+    pub filter: usize,
+    pub size: usize,
+    pub difference: u32,
+    pub geometry: usize,
+    pub exclude_size: bool,
+    pub exclude_resolution: bool,
+}
+impl Default for ImageOptions {
+    fn default() -> Self {
+        Self {
+            algorithm: 0,
+            filter: 0,
+            size: 0,
+            difference: 5,
+            geometry: 0,
+            exclude_size: false,
+            exclude_resolution: false,
+        }
+    }
+}
+impl ImageOptions {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.algorithm < 6, "Invalid Image hash");
+        ensure!(self.filter < 5, "Invalid Resize filter");
+        ensure!(self.size < 4, "Invalid Hash size");
+        ensure!(
+            (0..=40).contains(&self.difference),
+            "Maximum distance must be 0..=40"
+        );
+        ensure!(self.geometry < 3, "Invalid Geometry");
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct VideoOptions {
+    pub audio: bool,
+    pub tolerance: u32,
+    pub skip: u32,
+    pub seconds: u32,
+    pub windows: u32,
+    pub crop: bool,
+    pub duration_pct: u32,
+    pub window_pct: u32,
+    pub subclip_pct: u32,
+    pub exclude_size: bool,
+    pub exclude_resolution: bool,
+    pub coverage: u32,
+    pub ratio: u32,
+    pub minimum: u32,
+    pub difference: u32,
+    pub tiles: u32,
+    pub percent: u32,
+}
+impl Default for VideoOptions {
+    fn default() -> Self {
+        Self {
+            audio: false,
+            tolerance: 5,
+            skip: 15,
+            seconds: 10,
+            windows: 5,
+            crop: true,
+            duration_pct: 20,
+            window_pct: 60,
+            subclip_pct: 50,
+            exclude_size: false,
+            exclude_resolution: false,
+            coverage: 80,
+            ratio: 10,
+            minimum: 10,
+            difference: 300,
+            tiles: 4,
+            percent: 10,
+        }
+    }
+}
+impl VideoOptions {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (0..=20).contains(&self.tolerance),
+            "Visual tolerance must be 0..=20"
+        );
+        ensure!(
+            (0..=300).contains(&self.skip),
+            "Skip opening (s) must be 0..=300"
+        );
+        ensure!(
+            (2..=60).contains(&self.seconds),
+            "Window seconds must be 2..=60"
+        );
+        ensure!(
+            (1..=20).contains(&self.windows),
+            "Window count must be 1..=20"
+        );
+        ensure!(
+            (0..=100).contains(&self.duration_pct),
+            "Duration tolerance % must be 0..=100"
+        );
+        ensure!(
+            (0..=100).contains(&self.window_pct),
+            "Matching windows % must be 0..=100"
+        );
+        ensure!(
+            (0..=100).contains(&self.subclip_pct),
+            "Subclip coverage % must be 0..=100"
+        );
+        ensure!(
+            (0..=100).contains(&self.coverage),
+            "Audio coverage % must be 0..=100"
+        );
+        ensure!(
+            (0..=100).contains(&self.ratio),
+            "Audio length ratio % must be 0..=100"
+        );
+        ensure!(
+            (1..=86400).contains(&self.minimum),
+            "Minimum audio (s) must be 1..=86400"
+        );
+        ensure!(
+            (1..=100000).contains(&self.difference),
+            "Audio score × 100 must be 1..=100000"
+        );
+        ensure!(
+            (1..=4).contains(&self.tiles),
+            "Contact sheet frames must be 1..=4"
+        );
+        ensure!(
+            (0..=100).contains(&self.percent),
+            "Single-frame offset % must be 0..=100"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MusicOptions {
+    pub audio: bool,
+    pub title: bool,
+    pub artist: bool,
+    pub year: bool,
+    pub length: bool,
+    pub genre: bool,
+    pub bitrate: bool,
+    pub approximate: bool,
+    pub similar_titles: bool,
+    pub segment: u32,
+    pub difference: u32,
+}
+impl Default for MusicOptions {
+    fn default() -> Self {
+        Self {
+            audio: false,
+            title: true,
+            artist: true,
+            year: false,
+            length: false,
+            genre: false,
+            bitrate: false,
+            approximate: false,
+            similar_titles: false,
+            segment: 1000,
+            difference: 300,
+        }
+    }
+}
+impl MusicOptions {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (0..=8640000).contains(&self.segment),
+            "Min segment × 100 must be 0..=8640000"
+        );
+        ensure!(
+            (1..=100000).contains(&self.difference),
+            "Max score × 100 must be 1..=100000"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Inspection {
@@ -368,6 +575,9 @@ pub enum Evidence {
     BrokenFiles,
     BadNames,
     BadExtensions,
+    Images(ImageOptions),
+    Videos(VideoOptions),
+    Music(MusicOptions),
 }
 
 impl Default for Evidence {
@@ -400,6 +610,9 @@ impl Profile {
             Tool::BadNames => Evidence::BadNames,
             Tool::BadExtensions => Evidence::BadExtensions,
             Tool::BrokenFiles => Evidence::BrokenFiles,
+            Tool::SimilarImages => Evidence::Images(self.image),
+            Tool::SimilarVideos => Evidence::Videos(self.video),
+            Tool::SameMusic => Evidence::Music(self.music),
         }
     }
 }
@@ -419,6 +632,9 @@ impl Evidence {
             Self::BadNames => Tool::BadNames,
             Self::BadExtensions => Tool::BadExtensions,
             Self::BrokenFiles => Tool::BrokenFiles,
+            Self::Images(_) => Tool::SimilarImages,
+            Self::Videos(_) => Tool::SimilarVideos,
+            Self::Music(_) => Tool::SameMusic,
         }
     }
 
@@ -439,6 +655,9 @@ impl Evidence {
                 }
             ),
             Self::Size => "Size only · UNVERIFIED".into(),
+            Self::Images(_) | Self::Videos(_) | Self::Music(_) => {
+                format!("{} · SIMILAR ≠ identical", self.tool().label())
+            }
             Self::BigFiles { smallest, limit } => format!(
                 "{limit} {} files",
                 if smallest { "smallest" } else { "largest" }
@@ -466,6 +685,7 @@ pub struct Results {
     pub references: Vec<PathBuf>,
     pub evidence: Evidence,
     pub findings: std::collections::HashMap<PathBuf, Finding>,
+    pub details: std::collections::HashMap<PathBuf, String>,
     pub warnings: Vec<String>,
     pub timings: Vec<String>,
 }

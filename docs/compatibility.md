@@ -22,3 +22,5 @@ For [Implementation boundaries](spec.md#implementation-boundaries), use `qarmin/
 - Krokiet: [move dialog](https://github.com/qarmin/czkawka/blob/f9be31f586f9473a91b9fe3785b7ba76ddaecf44/krokiet/ui/popups/popup_move_folders.slint) and [move implementation](https://github.com/qarmin/czkawka/blob/f9be31f586f9473a91b9fe3785b7ba76ddaecf44/krokiet/src/file_actions/connect_move.rs).
 
 The installed crate contains the Core sources. The pinned Krokiet dialog and implementation were checked directly: they expose independent copy, preserve-structure and rename-on-conflict options and pass them to the item processor. Kijanka's no-clobber and verification rules take precedence. This baseline does not establish which revision earlier work consulted.
+
+Media comparison: `KIJANKA_MEDIA_SSH=1 bash tests/ssh.sh` exercises both image panes via the Unicode blocks protocol in an isolated OpenSSH PTY at 80×24 and 128×35. `tests/media.sh` exercises paired text previews and text-only video metadata. The preview unit test decodes real video sheets with FFmpeg. These do not establish native Kitty, Sixel or iTerm2 support for simultaneous images.

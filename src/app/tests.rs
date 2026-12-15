@@ -150,6 +150,33 @@ fn invalid_units_and_out_of_range_edits_keep_original_settings() {
 }
 
 #[test]
+fn every_tool_setting_has_help_and_safe_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = setup(dir.path());
+    for tool in Tool::all() {
+        a.switch_tool(*tool).unwrap();
+        let len = a.items().len();
+        for row in 0..len {
+            a.panels.last_mut().unwrap().pos = row;
+            let (name, hint) = a.setting_help();
+            assert!(!name.is_empty() && !hint.is_empty());
+        }
+    }
+    a.switch_tool(Tool::SimilarVideos).unwrap();
+    let pos = a
+        .items()
+        .iter()
+        .position(|v| v.starts_with("Window count"))
+        .unwrap();
+    a.panels.last_mut().unwrap().pos = pos;
+    press(&mut a, "\n");
+    send(&mut a, Key::Backspace);
+    press(&mut a, "21\n");
+    assert!(a.note.contains("1..=20"), "{}", a.note);
+    assert_eq!(a.config.current.video.windows, 5);
+}
+
+#[test]
 fn filesystem_options_and_flat_review_use_only_applicable_rows() {
     let dir = tempfile::tempdir().unwrap();
     let mut a = scanned(dir.path());

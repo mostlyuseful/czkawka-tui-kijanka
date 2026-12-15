@@ -204,7 +204,120 @@ impl App {
             Field::Filter => (),
             Field::Option(i) => {
                 let p = &mut self.config.current;
-                if i == 41 {
+                if i >= 43 {
+                    match i {
+                        46 => {
+                            let mut opts = p.image;
+                            opts.difference =
+                                value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.image = opts;
+                        }
+                        51 => {
+                            let mut opts = p.video;
+                            opts.tolerance =
+                                value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.video = opts;
+                        }
+                        52 => {
+                            let mut opts = p.video;
+                            opts.skip = value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.video = opts;
+                        }
+                        53 => {
+                            let mut opts = p.video;
+                            opts.seconds =
+                                value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.video = opts;
+                        }
+                        54 => {
+                            let mut opts = p.video;
+                            opts.windows =
+                                value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.video = opts;
+                        }
+                        56 => {
+                            let mut opts = p.video;
+                            opts.duration_pct =
+                                value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.video = opts;
+                        }
+                        57 => {
+                            let mut opts = p.video;
+                            opts.window_pct =
+                                value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.video = opts;
+                        }
+                        58 => {
+                            let mut opts = p.video;
+                            opts.subclip_pct =
+                                value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.video = opts;
+                        }
+                        61 => {
+                            let mut opts = p.video;
+                            opts.coverage =
+                                value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.video = opts;
+                        }
+                        62 => {
+                            let mut opts = p.video;
+                            opts.ratio = value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.video = opts;
+                        }
+                        63 => {
+                            let mut opts = p.video;
+                            opts.minimum =
+                                value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.video = opts;
+                        }
+                        64 => {
+                            let mut opts = p.video;
+                            opts.difference =
+                                value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.video = opts;
+                        }
+                        65 => {
+                            let mut opts = p.video;
+                            opts.tiles = value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.video = opts;
+                        }
+                        66 => {
+                            let mut opts = p.video;
+                            opts.percent =
+                                value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.video = opts;
+                        }
+                        76 => {
+                            let mut opts = p.music;
+                            opts.segment =
+                                value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.music = opts;
+                        }
+                        77 => {
+                            let mut opts = p.music;
+                            opts.difference =
+                                value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.music = opts;
+                        }
+                        _ => bail!("Not an editable field"),
+                    }
+                } else if i == 41 {
                     p.inspection.allowed = value.into();
                 } else if matches!(i, 20 | 22) {
                     let mut opts = p.filesystem.clone();
@@ -386,6 +499,98 @@ impl App {
                 *setting = !*setting;
                 return Ok(());
             }
+            43 => {
+                p.image.algorithm = (p.image.algorithm + 1) % 6;
+                return Ok(());
+            }
+            44 => {
+                p.image.filter = (p.image.filter + 1) % 5;
+                return Ok(());
+            }
+            45 => {
+                p.image.size = (p.image.size + 1) % 4;
+                return Ok(());
+            }
+            46 => p.image.difference.to_string(),
+            47 => {
+                p.image.geometry = (p.image.geometry + 1) % 3;
+                return Ok(());
+            }
+            48 => {
+                p.image.exclude_size = !p.image.exclude_size;
+                return Ok(());
+            }
+            49 => {
+                p.image.exclude_resolution = !p.image.exclude_resolution;
+                return Ok(());
+            }
+            50 => {
+                p.video.audio = !p.video.audio;
+                return Ok(());
+            }
+            51 => p.video.tolerance.to_string(),
+            52 => p.video.skip.to_string(),
+            53 => p.video.seconds.to_string(),
+            54 => p.video.windows.to_string(),
+            55 => {
+                p.video.crop = !p.video.crop;
+                return Ok(());
+            }
+            56 => p.video.duration_pct.to_string(),
+            57 => p.video.window_pct.to_string(),
+            58 => p.video.subclip_pct.to_string(),
+            59 => {
+                p.video.exclude_size = !p.video.exclude_size;
+                return Ok(());
+            }
+            60 => {
+                p.video.exclude_resolution = !p.video.exclude_resolution;
+                return Ok(());
+            }
+            61 => p.video.coverage.to_string(),
+            62 => p.video.ratio.to_string(),
+            63 => p.video.minimum.to_string(),
+            64 => p.video.difference.to_string(),
+            65 => p.video.tiles.to_string(),
+            66 => p.video.percent.to_string(),
+            67 => {
+                p.music.audio = !p.music.audio;
+                return Ok(());
+            }
+            68 => {
+                p.music.title = !p.music.title;
+                return Ok(());
+            }
+            69 => {
+                p.music.artist = !p.music.artist;
+                return Ok(());
+            }
+            70 => {
+                p.music.year = !p.music.year;
+                return Ok(());
+            }
+            71 => {
+                p.music.length = !p.music.length;
+                return Ok(());
+            }
+            72 => {
+                p.music.genre = !p.music.genre;
+                return Ok(());
+            }
+            73 => {
+                p.music.bitrate = !p.music.bitrate;
+                return Ok(());
+            }
+            74 => {
+                p.music.approximate = !p.music.approximate;
+                return Ok(());
+            }
+            75 => {
+                p.music.similar_titles = !p.music.similar_titles;
+                return Ok(());
+            }
+            76 => p.music.segment.to_string(),
+            77 => p.music.difference.to_string(),
             _ => bail!("Unknown option"),
         };
         self.edit(
@@ -634,7 +839,9 @@ impl App {
                 }
             }
             Page::Review if k == Key::Char('Y') => {
-                if self.plan.as_ref().unwrap().requires_sample_consent() {
+                if self.plan.as_ref().unwrap().requires_media_consent() {
+                    self.ask(Confirm::MediaRisk);
+                } else if self.plan.as_ref().unwrap().requires_sample_consent() {
                     self.ask(Confirm::SampleRisk);
                 } else {
                     self.confirm_last_copy();

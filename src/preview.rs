@@ -29,6 +29,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod video;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewKind {
+    Still,
+    /// A frame at `percent` (one tile), or 2–4 evenly spaced frames.
+    Video {
+        tiles: u8,
+        percent: u8,
+    },
+}
+
 const DEBOUNCE: Duration = Duration::from_millis(115);
 const MAX_INPUT: u64 = 32 << 20;
 const MAX_PIXELS: u64 = 24_000_000;
@@ -206,6 +218,7 @@ fn parse_probe(mut tty: impl Read, deadline: Instant) -> io::Result<Capabilities
 
 #[derive(Clone, PartialEq, Eq)]
 struct Target {
+    kind: PreviewKind,
     member: Member,
     size: Size,
 }
@@ -226,20 +239,27 @@ pub struct Preview {
     generation: Arc<AtomicU64>,
     current: Option<Target>,
     ready: Option<Output>,
-    mode: Mode,
+    display: Display,
+    other: Option<Box<Preview>>,
+    decoding_video: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Preview {
     pub fn new(mode: &str) -> Self {
-        let display = Display::new(mode);
+        Self::from_display(Display::new(mode))
+    }
+
+    fn from_display(display: Display) -> Self {
         let (pending, queued) = bounded(1);
         let (tx, results) = bounded(1);
         let jobs = queued.clone();
         let generation = Arc::new(AtomicU64::new(0));
         let active = generation.clone();
+        let decoding_video = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let busy = decoding_video.clone();
         let _ = thread::Builder::new()
             .name("preview".into())
-            .spawn(move || worker(display, jobs, tx, active));
+            .spawn(move || worker(display, jobs, tx, active, busy));
         Self {
             pending,
             queued,
@@ -247,11 +267,16 @@ impl Preview {
             generation,
             current: None,
             ready: None,
-            mode: display.mode,
+            display,
+            other: None,
+            decoding_video,
         }
     }
 
     pub fn hide(&mut self) {
+        if let Some(other) = &mut self.other {
+            other.hide();
+        }
         // The next Ratatui frame replaces the image cells (including Kitty
         // placeholders and Sixel/iTerm2 Skip cells) with ordinary cells.
         self.generation.fetch_add(1, Ordering::Relaxed);
@@ -261,6 +286,10 @@ impl Preview {
     }
 
     pub fn changed(&mut self) -> bool {
+        self.poll() | self.other.as_mut().is_some_and(|other| other.poll())
+    }
+
+    fn poll(&mut self) -> bool {
         let generation = self.generation.load(Ordering::Relaxed);
         match self.results.try_recv() {
             Ok(out) if self.current.is_some() && generation == out.generation => {
@@ -280,8 +309,49 @@ impl Preview {
     }
 
     pub fn draw(&mut self, frame: &mut Frame, area: Rect, member: Option<&Member>) {
+        self.draw_kind(frame, area, member, PreviewKind::Still);
+    }
+
+    pub fn compare(&mut self, frame: &mut Frame, area: Rect, left: &Member, right: &Member) {
+        let half = area.width / 2;
+        self.draw_one(
+            frame,
+            Rect::new(area.x, area.y, half, area.height),
+            Some(left),
+            PreviewKind::Still,
+        );
+        let other = self
+            .other
+            .get_or_insert_with(|| Box::new(Self::from_display(self.display)));
+        other.draw(
+            frame,
+            Rect::new(area.x + half, area.y, area.width - half, area.height),
+            Some(right),
+        );
+    }
+
+    pub fn draw_kind(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        member: Option<&Member>,
+        kind: PreviewKind,
+    ) {
+        if let Some(other) = &mut self.other {
+            other.hide();
+        }
+        self.draw_one(frame, area, member, kind);
+    }
+
+    fn draw_one(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        member: Option<&Member>,
+        kind: PreviewKind,
+    ) {
         frame.render_widget(Clear, area);
-        let block = Block::bordered().title(format!(" Preview · {:?} ", self.mode));
+        let block = Block::bordered().title(format!(" Preview · {:?} ", self.display.mode));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let Some(member) = member.filter(|_| !inner.is_empty()) else {
@@ -311,11 +381,12 @@ impl Preview {
         if !self
             .current
             .as_ref()
-            .is_some_and(|t| t.size == size && t.member == *member)
+            .is_some_and(|t| t.kind == kind && t.size == size && t.member == *member)
         {
             self.hide();
             let generation = self.generation.load(Ordering::Relaxed);
             let target = Target {
+                kind,
                 member: member.clone(),
                 size,
             };
@@ -361,22 +432,45 @@ impl Preview {
 impl Drop for Preview {
     fn drop(&mut self) {
         self.hide();
+        // Let the worker kill and reap an active video helper before the
+        // main process exits. Never wait indefinitely for filesystem I/O.
+        let start = Instant::now();
+        while self.decoding_video.load(Ordering::Acquire)
+            && start.elapsed() < Duration::from_secs(1)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
-fn worker(display: Display, jobs: Receiver<Job>, results: Sender<Output>, active: Arc<AtomicU64>) {
+fn worker(
+    display: Display,
+    jobs: Receiver<Job>,
+    results: Sender<Output>,
+    active: Arc<AtomicU64>,
+    busy: Arc<std::sync::atomic::AtomicBool>,
+) {
     let mut cache = Cache::default();
     while let Ok(mut job) = jobs.recv() {
         while let Ok(newer) = jobs.recv_timeout(DEBOUNCE) {
             job = newer;
         }
-        if active.load(Ordering::Relaxed) != job.generation {
+        let cancelled = || active.load(Ordering::Relaxed) != job.generation;
+        if cancelled() {
             continue;
         }
-        let (status, protocol) = match load(display, &job.target, &mut cache) {
+        busy.store(
+            matches!(job.target.kind, PreviewKind::Video { .. }),
+            Ordering::Release,
+        );
+        let (status, protocol) = match load_active(display, &job.target, &mut cache, &cancelled) {
             Ok(value) => value,
             Err(message) => (message.to_owned(), None),
         };
+        busy.store(false, Ordering::Release);
+        if cancelled() {
+            continue;
+        }
         if results
             .send(Output {
                 generation: job.generation,
@@ -393,6 +487,7 @@ fn worker(display: Display, jobs: Receiver<Job>, results: Sender<Output>, active
 // Cache pixels, not protocols: Kitty's one-shot transmission flag belongs
 // to one presentation, and a terminal can evict an old image at any time.
 struct Thumbnail {
+    kind: PreviewKind,
     stamp: Stamp,
     size: Size,
     details: String,
@@ -433,19 +528,50 @@ fn checked_file(member: &Member) -> io::Result<File> {
 }
 
 type Loaded = Result<(String, Option<Protocol>), &'static str>;
+#[cfg(test)]
 fn load(display: Display, target: &Target, cache: &mut Cache) -> Loaded {
+    load_active(display, target, cache, &|| false)
+}
+
+fn load_active(
+    display: Display,
+    target: &Target,
+    cache: &mut Cache,
+    cancelled: &dyn Fn() -> bool,
+) -> Loaded {
     let member = &target.member;
     let stamp = &member.stamp;
-    if stamp.size > MAX_INPUT {
+    if target.kind == PreviewKind::Still && stamp.size > MAX_INPUT {
         return Err("File exceeds preview limit");
     }
     let file = checked_file(member).map_err(|_| "Unavailable or changed")?;
     let thumb = if let Some(pos) = cache
         .0
         .iter()
-        .position(|t| t.stamp == *stamp && t.size == target.size)
+        .position(|t| t.kind == target.kind && t.stamp == *stamp && t.size == target.size)
     {
         cache.0.remove(pos).unwrap()
+    } else if let PreviewKind::Video { tiles, percent } = target.kind {
+        let bounds = display.bounds(target.size);
+        let (details, image) = video::sheet(
+            &file,
+            bounds,
+            display.mode == Mode::Text,
+            tiles,
+            percent,
+            cancelled,
+        )?;
+        let Some(image) = image else {
+            checked_file(member).map_err(|_| "Unavailable or changed")?;
+            return Ok((details, None));
+        };
+        Thumbnail {
+            kind: target.kind,
+            stamp: stamp.clone(),
+            size: target.size,
+            details,
+            image,
+        }
     } else {
         // Reject unrelated files after a signature read, especially on a NAS.
         let mut data = vec![0; stamp.size.min(64) as usize];
@@ -497,6 +623,7 @@ fn load(display: Display, target: &Target, cache: &mut Cache) -> Loaded {
         let (x, y) = display.bounds(target.size);
         let image = original.thumbnail(x.min(w), y.min(h)).into_rgba8().into();
         Thumbnail {
+            kind: target.kind,
             stamp: stamp.clone(),
             size: target.size,
             details,
@@ -508,8 +635,11 @@ fn load(display: Display, target: &Target, cache: &mut Cache) -> Loaded {
     if protocol.is_none() {
         details.push_str(" · text fallback");
     }
-    cache.insert(thumb);
     checked_file(member).map_err(|_| "Unavailable or changed")?;
+    if cancelled() {
+        return Err("Cancelled");
+    }
+    cache.insert(thumb);
     Ok((details, protocol))
 }
 
@@ -521,6 +651,7 @@ mod tests {
 
     fn target(path: &Path) -> Target {
         Target {
+            kind: PreviewKind::Still,
             member: Member {
                 path: path.into(),
                 stamp: Stamp::read(path).unwrap(),
@@ -654,6 +785,7 @@ mod tests {
         );
         for _ in 0..16 {
             cache.insert(Thumbnail {
+                kind: PreviewKind::Still,
                 stamp: t.member.stamp.clone(),
                 size: t.size,
                 details: String::new(),
@@ -661,6 +793,91 @@ mod tests {
             });
         }
         assert_eq!(cache.0.len(), CACHE_BYTES / (640 * 480 * 4));
+    }
+
+    #[test]
+    fn video_sheet_seek_cache_and_text_fallback() {
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie.mp4");
+        crate::child::capture(
+            Command::new("ffmpeg")
+                .env_remove("FFREPORT")
+                .args([
+                    "-nostdin",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=80x48:r=8:d=2",
+                    "-threads",
+                    "1",
+                    "-c:v",
+                    "mpeg4",
+                ])
+                .arg(&path),
+            || false,
+            Duration::from_secs(5),
+            1024,
+        )
+        .unwrap();
+        let mut t = target(&path);
+        let mut cache = Cache::default();
+        let display = Display::new("blocks");
+        assert_eq!(
+            load(display, &t, &mut cache).err(),
+            Some("Not a supported image")
+        );
+        t.kind = PreviewKind::Video {
+            tiles: 4,
+            percent: 0,
+        };
+        let (details, protocol) = load(Display::new("text"), &t, &mut cache).unwrap();
+        assert_eq!(details, "mpeg4 · 80×48 · 2.0s");
+        assert!(protocol.is_none() && cache.0.is_empty());
+        // Let capture spawn the probe before invalidating its generation.
+        let started = std::cell::Cell::new(false);
+        assert_eq!(
+            load_active(display, &t, &mut cache, &|| started.replace(true)).err(),
+            Some("Cancelled")
+        );
+        assert!(load(display, &t, &mut cache).unwrap().1.is_some());
+        let sheet = cache.0[0].image.to_rgb8();
+        for (x, y) in [(0, 0), (9, 0), (0, 9), (9, 9)] {
+            assert!(
+                image::imageops::crop_imm(&sheet, x, y, 9, 9)
+                    .to_image()
+                    .as_raw()
+                    .iter()
+                    .any(|&v| v > 0)
+            );
+        }
+        for percent in [0, 100, 0] {
+            t.kind = PreviewKind::Video { tiles: 1, percent };
+            assert!(load(display, &t, &mut cache).unwrap().1.is_some());
+        }
+        assert_eq!(cache.0.len(), 3);
+        assert_ne!(cache.0[0].image, cache.0[1].image);
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        let mut preview = Preview::new("blocks");
+        for tiles in [2, 3] {
+            let kind = PreviewKind::Video { tiles, percent: 0 };
+            terminal
+                .draw(|f| preview.draw_kind(f, f.area(), Some(&t.member), kind))
+                .unwrap();
+            assert!(preview.ready.is_none());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !preview.changed() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(preview.ready.as_ref().unwrap().protocol.is_some());
+        }
+        assert_eq!(Stamp::read(&path).unwrap(), t.member.stamp);
+        fs::write(&path, b"changed").unwrap();
+        assert_eq!(
+            load(display, &t, &mut cache).err(),
+            Some("Unavailable or changed")
+        );
     }
 
     #[test]

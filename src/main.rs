@@ -12,7 +12,7 @@ use ratatui::crossterm::{
     execute,
 };
 use std::{
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -52,7 +52,24 @@ fn run() -> Result<()> {
         }
     }
     let restore = Restore;
-    let mut term = ratatui::try_init()?;
+    // Terminal::drop calls eprintln! if it can't show a hidden cursor.
+    // After an SSH hangup stderr can be the same dead PTY; that panics
+    // again inside Ratatui's panic hook. Handle cursor errors fallibly on
+    // every exit, including a failed draw. There is only one TUI per process.
+    struct Screen(Option<ratatui::DefaultTerminal>);
+    impl Drop for Screen {
+        fn drop(&mut self) {
+            if let Some(mut term) = self.0.take()
+                && term.show_cursor().is_err()
+            {
+                // Don't retry in Drop on a lost terminal. These final frame
+                // buffers will be reclaimed at process exit.
+                std::mem::forget(term);
+            }
+        }
+    }
+    let mut screen = Screen(Some(ratatui::try_init()?));
+    let term = screen.0.as_mut().unwrap();
     execute!(io::stdout(), EnableBracketedPaste)?;
     // Crossterm's Unix reader can spin on EOF after a PTY hangup. Keep it
     // off the owner of the cancellation flags and terminal restoration. The
@@ -107,7 +124,7 @@ fn run() -> Result<()> {
             },
         }
     }
-    drop(term);
+    drop(screen);
     drop(restore);
     if app.config.warning.is_none() && !interrupted.load(Ordering::Relaxed) {
         app.config.persist()?;
@@ -116,7 +133,7 @@ fn run() -> Result<()> {
 }
 fn main() {
     if let Err(e) = run() {
-        eprintln!("kijanka: {}", clean(&format!("{e:#}")));
+        let _ = writeln!(io::stderr(), "kijanka: {}", clean(&format!("{e:#}")));
         std::process::exit(1)
     }
 }

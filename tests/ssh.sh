@@ -28,6 +28,12 @@ trap cleanup EXIT
 [[ $fixture =~ ^/[a-zA-Z0-9._/-]+$ && $bin =~ ^/[a-zA-Z0-9._/-]+$ && $sshd =~ ^/[a-zA-Z0-9._/-]+$ ]] || exit 1
 mkdir -p data ref conf/kijanka cache trash
 printf '%s\n' '[bindings]' 'setup_scan = "S"' 'profile_new = "N"' 'selection_apply = "A"' > conf/kijanka/config.toml
+mode=(--protocol text)
+if [[ ${KIJANKA_MEDIA_SSH:-0} == 1 ]]; then
+    mode=(--tool similar-images --protocol blocks)
+    ffmpeg -v error -f lavfi -i testsrc=size=320x240 -frames:v 1 -threads 1 ref/photo.png
+    cp ref/photo.png data/copy.png
+fi
 printf 'keyboard fixture' > data/a.txt
 cp data/a.txt data/b.txt
 cp data/a.txt ref/protected.txt
@@ -39,7 +45,7 @@ printf 'fixture %s\n' "$(<host.pub)" > known
 printf '%s\n' "HostKey $fixture/host" "AuthorizedKeysFile $fixture/client.pub" \
     'StrictModes no' 'AuthenticationMethods publickey' 'PermitUserEnvironment no' \
     'PermitUserRC no' 'DisableForwarding yes' 'PasswordAuthentication no' 'UsePAM no' \
-    "ForceCommand cd $fixture && echo \$\$ > ssh.pid && exec env XDG_CONFIG_HOME=$fixture/conf XDG_CACHE_HOME=$fixture/cache XDG_DATA_HOME=$fixture/trash $bin --protocol text --scan data --reference ref" > sshd_config
+    "ForceCommand cd $fixture && echo \$\$ > ssh.pid && exec env XDG_CONFIG_HOME=$fixture/conf XDG_CACHE_HOME=$fixture/cache XDG_DATA_HOME=$fixture/trash $bin ${mode[*]} --scan data --reference ref" > sshd_config
 sshcmd="ssh -F /dev/null -tt -o 'ProxyCommand=$sshd -i -e -f $fixture/sshd_config' -o IdentitiesOnly=yes -o IdentityAgent=none -i $fixture/client -o UserKnownHostsFile=$fixture/known -o StrictHostKeyChecking=yes -o BatchMode=yes fixture"
 expect_text() {
     local screen deadline=$((SECONDS+5))
@@ -54,6 +60,21 @@ expect_text() {
 tm -f /dev/null new-session -d -x 80 -y 24 "$sshcmd; echo status=\$?; sleep 15"
 expect_text 'Scan complete'
 expect_text 'REF K'
+if [[ ${KIJANKA_MEDIA_SSH:-0} == 1 ]]; then
+    expect_text 'Hamming'
+    tm send-keys P
+    expect_text 'Preview · Blocks'
+    expect_text '▀'
+    tm resize-window -x 128 -y 35
+    expect_text 'Png · 320×240'
+    expect_text '▀'
+    rendered=$(tm capture-pane -p)
+    [[ $(grep -o 'Preview · Blocks' <<<"$rendered" | wc -l) == 2 ]]
+    tm send-keys q
+    expect_text 'status=0'
+    echo 'OpenSSH side-by-side image preview rendered at two sizes'
+    exit 0
+fi
 # Exercise the tool selector on a narrow PTY, then return via the palette.
 tm send-keys Tab Tab Down Enter
 expect_text 'SAMPLED: differences'
@@ -173,8 +194,16 @@ pid=$(<ssh.pid)
 tm kill-window -t disconnect
 for _ in {1..60}; do
     [[ ! -e /proc/$pid/exe ]] && break
+    if grep -q '^CoreDumping:[[:space:]]*1' "/proc/$pid/status" 2>/dev/null; then
+        echo 'Abort during PTY shutdown' >&2
+        exit 1
+    fi
     sleep .05
 done
-[[ ! -e /proc/$pid/exe ]] || { echo 'Process survived PTY hangup' >&2; exit 1; }
+if [[ -e /proc/$pid/exe ]]; then
+    echo 'Process survived PTY hangup' >&2
+    ps -L -p "$pid" -o pid,ppid,stat,tty,comm,wchan:30 >&2
+    exit 1
+fi
 echo 'SSH setup, profiles, custom selection, review, trash, resize and disconnect checks passed.'
 bash "$interrupt_test" "$bin"

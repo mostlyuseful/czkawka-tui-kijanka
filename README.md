@@ -55,6 +55,14 @@ Trash and permanent deletion are available for these five tools. Regular files c
 
 For either correction tool, mark files and choose **o → Apply suggested names** or **:rename**. Check exact old and new names before **Y**. Existing or reserved destinations are skipped, late collisions cannot overwrite, and the original bytes aren't rewritten.
 
+## Media comparison
+
+- **Similar images** (`similar-images`): choose perceptual algorithm, hash width, filter, Hamming threshold and rotation/mirroring. **Δ** is Core's recorded bit difference. Groups can merge transitively; the score is not necessarily relative to the displayed keeper. **P** compares the current file and keeper side by side, or another member if the keeper is highlighted. **K** changes the keeper.
+- **Similar videos** (`similar-videos`): compare visual windows (tolerance, skip, duration, count, crop detection, length and overlap thresholds) or compare the audio track instead. **p** / **P** loads a contact sheet of up to four frames or one frame at the chosen percentage. FFmpeg and ffprobe must be available on the host. Previewing a video uses a pinned local file, an eight-second deadline and bounded output; **text** mode only probes metadata.
+- **Same music** (`same-music`): match all selected tags, optionally simplifying artist/title, or use audio fingerprints with segment length, score and title filtering. The header shows the match criterion; **i** shows metadata. Core does not provide pairwise video or music scores.
+
+**Similar files can be unique.** Marks require a survivor. Review includes each member, size and path. **Y** followed by **U** accepts that a selected file can differ from its keeper. This is individual file management, not deduplication: identity and metadata must still match, transferred bytes are verified, and replacing files with links is unavailable. References stay protected. Press **w** for diagnostics. Disable Core media cache to recompute matches; cached results are not action-time proof.
+
 ## A first duplicate scan
 
 1. In setup (`c`), highlight an include, reference or exclude row. Press **Enter** to type a path (Tab completes) or **b** to browse. In the browser, Enter enters a directory and Space chooses it. On an existing root use **r** to change its role or **d** to remove it from the list. Exclusion wins over reference, which wins over inclusion. When references are set, only groups with both a reference and an ordinary candidate appear. Never remove a reference to work around an access error.
@@ -111,6 +119,8 @@ Core's hash and prehash caches live under `$XDG_CACHE_HOME/kijanka` (default `~/
 
 ```sh
 mise run check           # formatting, Clippy, unit and integration tests
+bash tests/media.sh      # FFmpeg, ffprobe and tmux; disposable generated media
+KIJANKA_MEDIA_SSH=1 bash tests/ssh.sh # OpenSSH graphics and resize
 bash tests/inspection.sh # after build, non-root, with tmux and FFmpeg
 bash tests/duplicate-modes.sh # unverified name/size matches and guarded cleanup
 bash tests/filesystem.sh # after build: disposable 80×24 tmux sessions for all five filesystem tools
