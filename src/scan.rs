@@ -1,4 +1,5 @@
 //! Core always traverses. Sampling uses its size candidates, never the full-hash pipeline.
+mod filesystem;
 use crate::model::{Evidence, Group, Member, Profile, Results, Stamp, Tool, bytes, clean, show};
 use crate::sampling::Cache;
 use anyhow::{Context, Result, bail, ensure};
@@ -15,6 +16,7 @@ use czkawka_core::{
         DuplicateEntry, DuplicateFinder, DuplicateFinderParameters, core::get_duplicate_cache_file,
     },
 };
+pub(crate) use filesystem::{empty_tree, invalid_link};
 use rayon::prelude::*;
 use std::{
     collections::BTreeMap,
@@ -139,13 +141,15 @@ pub fn preflight(profile: &Profile) -> Result<Preflight> {
 
 struct Prepared {
     review: Preflight,
-    core: DuplicateFinder,
+    cache: bool,
     included: Vec<PathBuf>,
     excluded: Vec<PathBuf>,
     sample_cache: Option<PathBuf>,
 }
 fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
     p.sample.validate()?;
+    p.filesystem.validate()?;
+    let recursive = p.recursive || p.tool == Tool::EmptyFolders;
     ensure!(
         p.min >= 1 && p.min <= p.max,
         "Core requires 1 ≤ minimum size ≤ maximum size"
@@ -193,7 +197,7 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
             }
         }
     };
-    let collapse = p.recursive && !p.one_fs;
+    let collapse = recursive && !p.one_fs;
     compact(&mut excluded, true, "exclude");
     compact(&mut included, collapse, "include");
     compact(&mut refs, collapse, "reference");
@@ -209,7 +213,7 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
         }
     });
     ensure!(
-        refs.is_empty() || !active_refs.is_empty(),
+        !p.tool.grouped() || refs.is_empty() || !active_refs.is_empty(),
         "All references are excluded; adjust exclusions or remove reference mode"
     );
     if refs.len() != active_refs.len() {
@@ -259,15 +263,31 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
             .lines
             .push("One filesystem: Core allows devices of ALL starting roots.".into());
     }
-    if !p.recursive {
+    if !recursive {
         review
             .lines
             .push("Not recursive: direct files of each starting root only.".into());
     }
     if !refs.is_empty() {
+        review.lines.push(
+            if p.tool.grouped() {
+                "Only groups with a reference and an ordinary copy are shown."
+            } else {
+                "References are protected and excluded from this search."
+            }
+            .into(),
+        );
+    }
+    if p.tool == Tool::Temporary {
+        review.lines.push(clean(&format!(
+            "Suffixes: {}",
+            p.filesystem.suffixes.join(", ")
+        )));
+    }
+    if p.tool == Tool::EmptyFolders {
         review
             .lines
-            .push("Only groups with a reference and an ordinary copy are shown.".into());
+            .push("Always recursive · scan roots themselves are never removed".into());
     }
     if let Evidence::Sampled(sample) = p.evidence() {
         review
@@ -276,12 +296,18 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
     }
     // Keep explicit nested traversal roots in nonrecursive/one-filesystem mode.
     // The latter uses Core's set of devices across all starting directories.
-    included.extend(active_refs);
-    normalize(&mut included, p.recursive && !p.one_fs);
+    if p.tool.grouped() {
+        included.extend(active_refs);
+    } else {
+        excluded.extend(active_refs);
+        normalize(&mut excluded, true);
+    }
+    normalize(&mut included, collapse);
     normalize(&mut refs, true);
     result.references = refs;
     let mut sample_cache = None;
-    let cache = p.cache
+    let cache = matches!(p.tool, Tool::Hash | Tool::Sampled)
+        && p.cache
         && match cache_dir(p, &result.references) {
             Ok(dir) => {
                 ensure!(
@@ -306,22 +332,10 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
                 false
             }
         };
-    let mut core = DuplicateFinder::new(DuplicateFinderParameters::new(
-        match p.tool {
-            Tool::Sampled => CheckingMethod::Size,
-            Tool::Hash => CheckingMethod::Hash,
-        },
-        p.algorithm.into(),
-        cache && p.prehash,
-        p.cache_min,
-        p.prehash_min,
-        false,
-    ));
-    configure(&mut core, p, &included, &excluded, cache)?;
     review.lines.extend(result.warnings.iter().cloned());
     Ok(Prepared {
         review,
-        core,
+        cache,
         included,
         excluded,
         sample_cache,
@@ -339,14 +353,16 @@ fn configure(
     core.set_delete_method(DeleteMethod::None);
     core.set_use_cache(cache);
     core.set_hide_hard_links(false);
-    core.set_recursive_search(p.recursive);
+    core.set_recursive_search(p.recursive || p.tool == Tool::EmptyFolders);
     core.set_exclude_other_filesystems(p.one_fs);
     core.set_minimal_file_size(p.min);
     core.set_maximal_file_size(p.max);
     core.set_included_paths(included.to_vec());
     core.set_excluded_paths(excluded.to_vec());
-    core.set_allowed_extensions(p.extensions.clone());
-    core.set_excluded_extensions(p.exclude_extensions.clone());
+    if p.tool.extensions() {
+        core.set_allowed_extensions(p.extensions.clone());
+        core.set_excluded_extensions(p.exclude_extensions.clone());
+    }
     core.set_excluded_items(p.exclude_patterns.clone());
     // Core silently ignores invalid patterns/extensions after warning. Don't
     // continue with a broader scan than requested.
@@ -494,7 +510,7 @@ fn search(
         .timings
         .push(format!("Core scan: {:.2?}", core_start.elapsed()));
     result.timings.extend(stages);
-    ensure!(!cancelled() && !core.get_stopped_search(), "Scan cancelled");
+    ensure!(!cancelled(), "Scan cancelled");
     let messages = core.get_text_messages();
     if let Some(reason) = &messages.critical {
         bail!("{}", clean(reason));
@@ -507,10 +523,37 @@ fn search(
     result
         .warnings
         .extend(messages.warnings.iter().map(|m| clean(m)));
+    ensure!(!core.get_stopped_search(), "Core stopped the scan");
     for message in &messages.messages {
         let _ = progress.try_send(clean(message));
     }
     Ok(())
+}
+
+struct Scan<'a> {
+    profile: &'a Profile,
+    included: &'a [PathBuf],
+    excluded: &'a [PathBuf],
+    stop: &'a Arc<AtomicBool>,
+    progress: &'a Sender<String>,
+    started: Instant,
+}
+
+impl Scan<'_> {
+    fn find<T: CommonData + Search>(&self, mut core: T, out: &mut Results) -> Result<T> {
+        configure(&mut core, self.profile, self.included, self.excluded, false)?;
+        search(&mut core, self.stop, self.progress, out, self.started)?;
+        Ok(core)
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(!self.stop.load(Ordering::Relaxed), "Scan cancelled");
+        Ok(())
+    }
+
+    fn allowed(&self, path: &Path) -> bool {
+        under(path, self.included) && !under(path, self.excluded)
+    }
 }
 
 pub fn run_reviewed(
@@ -529,7 +572,7 @@ pub fn run_reviewed(
     let _ = progress.try_send("[...] Checking directories".into());
     let Prepared {
         review,
-        mut core,
+        cache,
         included,
         excluded,
         sample_cache,
@@ -539,6 +582,35 @@ pub fn run_reviewed(
         "Directories or exclusions changed since preflight; review again"
     );
     ensure!(!cancelled(), "Scan cancelled");
+    let job = Scan {
+        profile,
+        included: &included,
+        excluded: &excluded,
+        stop: &stop,
+        progress: &progress,
+        started,
+    };
+    if !profile.tool.grouped() {
+        job.filesystem(&mut result)?;
+        ensure!(!cancelled(), "Scan cancelled");
+        result
+            .timings
+            .push(format!("Scan total: {:.2?}", started.elapsed()));
+        return Ok(result);
+    }
+    let mut core = DuplicateFinder::new(DuplicateFinderParameters::new(
+        match profile.tool {
+            Tool::Sampled => CheckingMethod::Size,
+            Tool::Hash => CheckingMethod::Hash,
+            _ => bail!("Not a duplicate search"),
+        },
+        profile.algorithm.into(),
+        cache && profile.prehash,
+        profile.cache_min,
+        profile.prehash_min,
+        false,
+    ));
+    configure(&mut core, profile, &included, &excluded, cache)?;
     search(&mut core, &stop, &progress, &mut result, started)?;
     // Core's hash_reference_folders partitions by path, drops groups without
     // both roles, then discards *all but one* reference. Apply that predicate
@@ -546,6 +618,7 @@ pub fn run_reviewed(
     let candidates: Vec<_> = match result.evidence {
         Evidence::Sampled(_) => core.get_files_sorted_by_size().values().collect(),
         Evidence::Hash(_) => core.get_files_sorted_by_hash().values().flatten().collect(),
+        _ => bail!("Unexpected duplicate evidence"),
     };
     let total: usize = candidates.iter().map(|g| g.len()).sum();
     let workers = thread::available_parallelism()

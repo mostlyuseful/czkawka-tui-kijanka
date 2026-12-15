@@ -1,7 +1,8 @@
 //! Linux file operations. Plans own their evidence, not references into a mutable view.
+mod filesystem;
 mod recycle;
 use crate::model::{
-    Algorithm, Evidence, Member, Operation, Results, Sampling, Stamp, bytes, clean,
+    Algorithm, Evidence, Finding, Member, Operation, Results, Sampling, Stamp, bytes, clean,
 };
 use anyhow::{Context, Result, bail, ensure};
 use crossbeam_channel::Sender;
@@ -59,6 +60,7 @@ type Stop = Arc<AtomicBool>;
 pub struct Plan {
     pub lines: Vec<String>,
     pub all_copies: bool,
+    evidence: Evidence,
     sampling: Option<Sampling>,
     risk_accepted: bool,
     strict: bool,
@@ -82,6 +84,7 @@ impl Plan {
 struct Batch {
     index: usize,
     hash: String,
+    finding: Option<Finding>,
     retained: Vec<Member>, // reviewed keeper first
     items: Vec<Item>,
 }
@@ -367,6 +370,7 @@ pub fn plan(
             ensure!(!strict, "Strict verification requires a full-hash scan");
             (Algorithm::Blake3, Some(sample))
         }
+        _ => (Algorithm::Blake3, None),
     };
     let roots = results
         .references
@@ -406,6 +410,14 @@ pub fn plan(
             algorithm
         ),
     ];
+    if !tool.grouped() {
+        lines[1] = format!(
+            "{} · {} marked (including hidden) · recheck identity",
+            results.evidence.label(),
+            marked.len()
+        );
+        lines.push("Individual items · no duplicate or retained copy guaranteed".into());
+    }
     if let Some(sample) = sampling {
         lines.push(format!(
             "{} · differences outside samples are NOT detected",
@@ -425,7 +437,11 @@ pub fn plan(
         if selected.is_empty() {
             continue;
         }
-        ensure!(!group.key.is_empty(), "Missing hash; rescan");
+        ensure!(!group.key.is_empty(), "Missing scan evidence; rescan");
+        ensure!(
+            tool.grouped() || group.files.len() == 1,
+            "Ambiguous finding"
+        );
         if let Some(k) = keepers.get(&index) {
             let at = retained
                 .iter()
@@ -440,15 +456,28 @@ pub fn plan(
             );
             retained.sort_by_key(|f| (!f.reference, &f.path));
         }
-        lines.push(format!(
-            "Group {} · {}",
-            index + 1,
-            retained.first().map_or_else(
-                || "ALL COPIES MARKED".into(),
-                |k| format!("keep {:?}", k.path)
-            )
-        ));
-        all_copies |= retained.is_empty() && !matches!(action, Action::Transfer { copy: true, .. });
+        if tool.grouped() {
+            lines.push(format!(
+                "Group {} · {}",
+                index + 1,
+                retained.first().map_or_else(
+                    || "ALL COPIES MARKED".into(),
+                    |k| format!("keep {:?}", k.path)
+                )
+            ));
+            all_copies |=
+                retained.is_empty() && !matches!(action, Action::Transfer { copy: true, .. });
+        } else {
+            lines.push(group.key.clone());
+        }
+        let finding = results.findings.get(&selected[0].path).cloned();
+        if let Some(Finding::EmptyTree(tree)) = &finding {
+            lines.extend(
+                tree.iter()
+                    .skip(1)
+                    .map(|(path, _)| format!("  child {path:?}")),
+            );
+        }
         let mut items = Vec::new();
         for source in selected {
             ensure!(seen.insert(&source.path), "Ambiguous duplicate result path");
@@ -482,6 +511,7 @@ pub fn plan(
         groups.push(Batch {
             index,
             hash: group.key.clone(),
+            finding,
             retained: retained.into_iter().cloned().collect(),
             items,
         });
@@ -493,8 +523,9 @@ pub fn plan(
     lines.insert(
         1,
         format!(
-            "{} group{} · {} selected · estimated immediate savings {}",
+            "{} {}{} · {} selected · estimated immediate savings {}",
             groups.len(),
+            if tool.grouped() { "group" } else { "item" },
             if groups.len() == 1 { "" } else { "s" },
             bytes(logical),
             bytes(savings)
@@ -503,6 +534,7 @@ pub fn plan(
     Ok(Plan {
         lines: lines.into_iter().map(|line| clean(&line)).collect(),
         all_copies,
+        evidence: results.evidence,
         sampling,
         risk_accepted: false,
         strict,
@@ -551,7 +583,7 @@ impl Checked<'_> {
         ensure!(
             (current.dev(), current.ino()) == (pinned.dev(), pinned.ino())
                 && Stamp::from_meta(&self.file.metadata()?) == self.stamp
-                && Stamp::read(self.path)? == self.stamp,
+                && Stamp::from_meta(&self.path.symlink_metadata()?) == self.stamp,
             "unstable or replaced: {:?}",
             self.path
         );
@@ -565,6 +597,7 @@ impl Checked<'_> {
 }
 
 struct Worker {
+    evidence: Evidence,
     action: Action,
     sampling: Option<Sampling>,
     roots: Vec<Anchor>,
@@ -598,6 +631,18 @@ impl Worker {
                 && stamp.links == *self.links.get(&stamp.id).unwrap_or(&expected.links),
             "identity, type, size or link count changed; review again"
         );
+        if !self.evidence.tool().grouped() {
+            ensure!(stamp == *expected, "item changed; review again");
+            let checked = Checked {
+                path,
+                file,
+                dir,
+                stamp,
+            };
+            self.check_regular(&checked)?;
+            checked.check()?;
+            return Ok(checked);
+        }
         // Core only pairs cached hashes with whole-second mtimes. A stamp
         // becomes trustworthy after the first fresh read within THIS group.
         // Strict mode also re-reads unchanged keepers for each target.
@@ -646,6 +691,12 @@ impl Worker {
     }
 
     fn run(&mut self, batch: &Batch, item: &Item, target: Option<&Target>) -> Result<()> {
+        if matches!(
+            self.evidence,
+            Evidence::EmptyFolders | Evidence::InvalidSymlinks
+        ) {
+            return self.special(batch, &item.source);
+        }
         let mut source = self.validate(&item.source, &batch.hash)?;
         let mut keeper = None;
         for member in &batch.retained {
@@ -677,7 +728,7 @@ impl Worker {
                 source.remove()?;
                 removed = true;
             }
-            Action::Trash => recycle::put(&source, keeper, &self.roots, &self.stop)
+            Action::Trash => recycle::put(&source, keeper, &self.roots, &self.stop, || Ok(()))
                 .context("unsafe or unavailable trash; no permanent fallback")?,
             Action::Hardlink | Action::Symlink => {
                 let k = keeper.context("no keeper")?;
@@ -690,7 +741,10 @@ impl Worker {
             }
             Action::Transfer { copy, .. } => {
                 let out = target.context("missing destination")?;
-                let strong = &self.verified[&source.stamp.id].1;
+                let strong = self
+                    .verified
+                    .get(&source.stamp.id)
+                    .map_or("", |v| v.1.as_str());
                 removed = self.transfer(&mut source, keeper, out, strong, copy)?;
             }
         }
@@ -761,7 +815,8 @@ impl Worker {
             .tempfile_in(fdpath(&fd))?;
         // A sample cannot verify a copy. Hash the bytes already passing through
         // this loop, without a second full read of the source or its keeper.
-        let mut copied = self.sampling.map(|_| blake3::Hasher::new());
+        let mut copied =
+            (self.sampling.is_some() || !self.evidence.tool().grouped()).then(blake3::Hasher::new);
         let mut buf = vec![0; 128 * 1024];
         loop {
             running(&self.stop)?;
@@ -983,6 +1038,7 @@ pub fn execute_with_updates(plan: Plan, stop: Stop, progress: Sender<String>) ->
     }
     let mut worker = Worker {
         sampling: plan.sampling,
+        evidence: plan.evidence,
         action: plan.action,
         algorithm: plan.algorithm,
         strict: plan.strict,
@@ -996,7 +1052,8 @@ pub fn execute_with_updates(plan: Plan, stop: Stop, progress: Sender<String>) ->
     for batch in &plan.groups {
         worker.verified.clear();
         // With no keeper, establish equivalence before the first removal.
-        if batch.retained.is_empty()
+        if plan.evidence.tool().grouped()
+            && batch.retained.is_empty()
             && !worker.stop.load(Ordering::Relaxed)
             && let Err(e) = batch
                 .items

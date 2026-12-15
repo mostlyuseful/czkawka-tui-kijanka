@@ -150,6 +150,40 @@ fn invalid_units_and_out_of_range_edits_keep_original_settings() {
 }
 
 #[test]
+fn filesystem_options_and_flat_review_use_only_applicable_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = scanned(dir.path());
+    press(&mut a, ":big-files\n");
+    let row = a
+        .items()
+        .iter()
+        .position(|s| s.starts_with("File limit"))
+        .unwrap();
+    a.panels.last_mut().unwrap().pos = row;
+    press(&mut a, "\n");
+    assert_eq!(a.editor.as_ref().unwrap().field, Field::Option(20));
+    send(&mut a, Key::Backspace);
+    send(&mut a, Key::Backspace);
+    press(&mut a, "2");
+    press(&mut a, "\nj\n");
+    assert!(a.config.current.filesystem.smallest);
+    interactive_scan(&mut a);
+    assert_eq!(a.table.rows.len(), 2);
+    assert!(a.table.selection.keepers.is_empty());
+    assert!(
+        !a.palette_entries()
+            .iter()
+            .any(|(_, desc)| desc.contains("hardlink") || desc.contains("keeper"))
+    );
+    press(&mut a, ":select all\n");
+    wait(&mut a);
+    press(&mut a, "\n");
+    assert_eq!(a.table.selection.marked.len(), 2);
+    press(&mut a, "o");
+    assert_eq!(a.items(), ["Trash", "Move / copy…", "PERMANENT DELETE"]);
+}
+
+#[test]
 fn sidebar_and_palette_switch_tools_without_reusing_results() {
     let dir = tempfile::tempdir().unwrap();
     let mut a = scanned(dir.path());

@@ -1,4 +1,4 @@
-//! Freedesktop Trash 1.0, regular files only. Unlike a general-purpose
+//! Freedesktop Trash 1.0, pinned entries only. Unlike a general-purpose
 //! trash API this must not fall back to copy+unlink across filesystems.
 use super::*;
 use std::os::unix::ffi::OsStrExt;
@@ -64,6 +64,7 @@ pub(super) fn put(
     keeper: Option<&Checked<'_>>,
     roots: &[Anchor],
     stop: &Stop,
+    verify: impl Fn() -> Result<()>,
 ) -> Result<()> {
     let home = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -79,7 +80,10 @@ pub(super) fn put(
         let top = volume_root(mnt)?;
         (local(&top, uid), source.path.strip_prefix(top)?)
     };
-    ensure!(!source.path.starts_with(&trash), "already in trash");
+    ensure!(
+        !source.path.starts_with(&trash) && !trash.starts_with(source.path),
+        "overlap with trash"
+    );
     let _root = ensure_private(&trash, roots, mnt, uid)?;
     let files = ensure_private(&trash.join("files"), roots, mnt, uid)?;
     let info = ensure_private(&trash.join("info"), roots, mnt, uid)?;
@@ -124,6 +128,7 @@ pub(super) fn put(
             if let Some(k) = keeper {
                 k.check()?;
             }
+            verify()?;
             source.check()?;
             running(stop)
         };

@@ -26,6 +26,7 @@ pub struct Index {
 }
 impl Index {
     pub fn build(data: &Results, q: &Query) -> Self {
+        let grouped = data.evidence.tool().grouped();
         let mut index = Self::default();
         index.ordered.reserve(data.groups.len());
         index.counts.reserve(data.groups.len());
@@ -62,8 +63,9 @@ impl Index {
             index.counts.push(ids.len());
             // The common case needs no second path set or per-inode map.
             // Fall back to the full accounting for aliases or external links.
-            let potential = if ids.len() == files.len() && files.iter().all(|f| f.stamp.links == 1)
-            {
+            let potential = if !grouped {
+                0
+            } else if ids.len() == files.len() && files.iter().all(|f| f.stamp.links == 1) {
                 let candidates = files.iter().filter(|f| !f.reference).count();
                 files[0]
                     .stamp
@@ -87,6 +89,29 @@ impl Index {
                 .then_with(|| a.path.cmp(&b.path))
             });
             index.ordered.push((g, visible));
+        }
+        if !grouped {
+            // Flat scans keep Core's size ranking unless the user selects
+            // an explicit sort. Stable native paths break ties.
+            index.ordered.sort_by(|(g, _), (h, _)| {
+                let a = &data.groups[*g].files[0];
+                let b = &data.groups[*h].files[0];
+                match q.files {
+                    1 => a.path.file_name().cmp(&b.path.file_name()),
+                    2 => a.path.cmp(&b.path),
+                    3 => b.stamp.mtime.cmp(&a.stamp.mtime),
+                    4 => b.stamp.size.cmp(&a.stamp.size),
+                    _ => match data.evidence {
+                        Evidence::BigFiles { smallest: true, .. } => {
+                            a.stamp.size.cmp(&b.stamp.size)
+                        }
+                        Evidence::BigFiles { .. } => b.stamp.size.cmp(&a.stamp.size),
+                        _ => a.path.cmp(&b.path),
+                    },
+                }
+                .then_with(|| a.path.cmp(&b.path))
+            });
+            return index;
         }
         index.ordered.sort_by_key(|(g, _)| {
             (
@@ -165,7 +190,12 @@ pub fn suggest(
     }
     Ok(Draft {
         summary: format!(
-            "Δ {changed} files · {groups} groups → {} marked · est. {}",
+            "Δ {changed} files · {groups} {} → {} marked · est. {}",
+            if data.evidence.tool().grouped() {
+                "groups"
+            } else {
+                "items"
+            },
             marked.len(),
             bytes(savings)
         ),
@@ -196,10 +226,12 @@ impl Table {
             ..Default::default()
         };
         let index = Index::build(&data, &query);
+        let grouped = data.evidence.tool().grouped();
         let keepers = data
             .groups
             .iter()
             .enumerate()
+            .filter(|_| grouped)
             .map(|(i, g)| {
                 (
                     i,
@@ -223,7 +255,7 @@ impl Table {
             ..Default::default()
         };
         t.rebuild();
-        t.cursor = usize::from(t.rows.len() > 1);
+        t.cursor = usize::from(grouped && t.rows.len() > 1);
         t
     }
     /// Called off the UI thread after the file worker finishes. Only surviving
@@ -245,7 +277,10 @@ impl Table {
                     ));
                     continue;
                 };
-                if !kijanka::scan::eligible(&files, &data.references) {
+                if files.is_empty()
+                    || (data.evidence.tool().grouped()
+                        && !kijanka::scan::eligible(&files, &data.references))
+                {
                     continue;
                 }
                 group.files = files;
@@ -270,11 +305,12 @@ impl Table {
                     selection.logical = selection.logical.saturating_add(f.stamp.size);
                 }
             }
-            if let Some(f) = group
-                .files
-                .iter()
-                .filter(|f| !selection.marked.contains(&f.path))
-                .min_by_key(|f| (Some(&f.path) != keeper, !f.reference, &f.path))
+            if data.evidence.tool().grouped()
+                && let Some(f) = group
+                    .files
+                    .iter()
+                    .filter(|f| !selection.marked.contains(&f.path))
+                    .min_by_key(|f| (Some(&f.path) != keeper, !f.reference, &f.path))
             {
                 selection.keepers.insert(g, f.path.clone());
             }
@@ -282,6 +318,13 @@ impl Table {
                 .savings
                 .saturating_add(review::savings(&group, &selection.marked));
             groups.push(group);
+        }
+        if !data.findings.is_empty() {
+            let paths: HashSet<_> = groups
+                .iter()
+                .flat_map(|g| g.files.iter().map(|f| &f.path))
+                .collect();
+            data.findings.retain(|p, _| paths.contains(p));
         }
         data.groups = groups;
         self.index = Arc::new(Index::build(data, &self.query));
@@ -305,7 +348,9 @@ impl Table {
         let old = self.row();
         self.rows.clear();
         for (g, ids) in &self.index.ordered {
-            self.rows.push(Row(*g, None));
+            if self.data.evidence.tool().grouped() {
+                self.rows.push(Row(*g, None));
+            }
             if !self.folded.contains(g) {
                 self.rows.extend(ids.iter().map(|&i| Row(*g, Some(i))));
             }
@@ -345,6 +390,9 @@ impl Table {
         }
     }
     pub fn fold(&mut self, value: Option<bool>) {
+        if !self.data.evidence.tool().grouped() {
+            return;
+        }
         if let Some(Row(g, _)) = self.row() {
             if value.unwrap_or(!self.folded.contains(&g)) {
                 self.folded.insert(g);
@@ -379,18 +427,22 @@ impl Table {
         let old = review::savings(group, &s.marked);
         if s.marked.remove(&f.path) {
             s.logical -= f.stamp.size;
-            s.keepers.entry(g).or_insert_with(|| f.path.clone());
+            if self.data.evidence.tool().grouped() {
+                s.keepers.entry(g).or_insert_with(|| f.path.clone());
+            }
         } else {
-            let survivor = group
-                .files
-                .iter()
-                .filter(|other| other.path != f.path && !s.marked.contains(&other.path))
-                .min_by_key(|other| (!other.reference, &other.path));
-            let Some(k) = survivor else {
-                anyhow::bail!("Last copy protected. Use Selection for an explicit override.")
-            };
-            if s.keepers.get(&g).is_none_or(|p| p == &f.path) {
-                s.keepers.insert(g, k.path.clone());
+            if self.data.evidence.tool().grouped() {
+                let survivor = group
+                    .files
+                    .iter()
+                    .filter(|other| other.path != f.path && !s.marked.contains(&other.path))
+                    .min_by_key(|other| (!other.reference, &other.path));
+                let Some(k) = survivor else {
+                    anyhow::bail!("Last copy protected. Use Selection for an explicit override.")
+                };
+                if s.keepers.get(&g).is_none_or(|p| p == &f.path) {
+                    s.keepers.insert(g, k.path.clone());
+                }
             }
             s.marked.insert(f.path.clone());
             s.logical = s.logical.saturating_add(f.stamp.size);

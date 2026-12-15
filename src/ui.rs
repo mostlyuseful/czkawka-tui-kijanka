@@ -66,19 +66,34 @@ fn tail(text: &str, width: usize) -> String {
 fn table(f: &mut Frame, app: &mut App, r: Rect) {
     let t = &mut app.table;
     let q = &t.query;
-    let title = format!(
-        "{} group{} · {} / {}{}{}",
-        t.data.groups.len(),
-        if t.data.groups.len() == 1 { "" } else { "s" },
-        GROUPS[q.groups],
-        FILES[q.files],
-        if q.aliases { " · aliases" } else { "" },
-        if q.filter.is_empty() {
-            String::new()
-        } else {
-            format!(" · /{}", clean(&q.filter))
-        }
-    );
+    let grouped = app.config.current.tool.grouped();
+    let title = if !grouped {
+        format!(
+            "{} item{} · {}{}",
+            t.data.groups.len(),
+            if t.data.groups.len() == 1 { "" } else { "s" },
+            ["scan order", "name", "path", "modified", "size"][q.files],
+            if q.filter.is_empty() {
+                String::new()
+            } else {
+                format!(" · /{}", clean(&q.filter))
+            }
+        )
+    } else {
+        format!(
+            "{} group{} · {} / {}{}{}",
+            t.data.groups.len(),
+            if t.data.groups.len() == 1 { "" } else { "s" },
+            GROUPS[q.groups],
+            FILES[q.files],
+            if q.aliases { " · aliases" } else { "" },
+            if q.filter.is_empty() {
+                String::new()
+            } else {
+                format!(" · /{}", clean(&q.filter))
+            }
+        )
+    };
     let b = block(title, app.focus == Focus::Results || app.full.is_some());
     let inner = b.inner(r);
     f.render_widget(b, r);
@@ -141,6 +156,21 @@ fn table(f: &mut Frame, app: &mut App, r: Rect) {
             } else {
                 Style::default()
             };
+            if !grouped {
+                let w = (inner.width as usize / 3).clamp(10, 48);
+                line(
+                    f,
+                    rect,
+                    format!(
+                        " {flag} {:w$} {:>10}  {}  {dir}",
+                        clip(&name, w),
+                        bytes(file.stamp.size),
+                        clean(&group.key)
+                    ),
+                    style,
+                );
+                continue;
+            }
             let w = (inner.width as usize / 4).clamp(10, 36);
             let name = clip(&name, w);
             let details = if inner.width >= 72 {
@@ -207,7 +237,7 @@ fn workspace(f: &mut Frame, app: &mut App, preview: &mut Preview, area: Rect) {
         } else {
             ""
         },
-        if app.config.strict() {
+        if app.config.current.tool == Tool::Hash && app.config.strict() {
             " · strict"
         } else {
             ""
@@ -216,8 +246,9 @@ fn workspace(f: &mut Frame, app: &mut App, preview: &mut Preview, area: Rect) {
     f.render_widget(Paragraph::new(paths).block(block(label, false)), roots);
     let tools =
         app.sidebar && (area.width >= 110 || app.focus == Focus::Tools || app.force_sidebar);
-    let image =
-        app.preview && (area.width >= 100 || app.focus == Focus::Preview || app.force_preview);
+    let image = app.command_available("preview")
+        && app.preview
+        && (area.width >= 100 || app.focus == Focus::Preview || app.force_preview);
     let [side, list, pane] = Layout::horizontal([
         Constraint::Length(if tools { 21 } else { 0 }),
         Constraint::Min(24),
@@ -276,6 +307,16 @@ fn panel(f: &mut Frame, app: &mut App, area: Rect) -> String {
             );
             contextual.as_str()
         }),
+        Page::Rules if !app.config.current.tool.grouped() => {
+            ("Selection", "Enter apply / configure · Esc cancel")
+        }
+        Page::Custom if !app.config.current.tool.grouped() => {
+            contextual = format!(
+                "Space enable · Enter edit · {} apply · Esc cancel",
+                key("selection_apply")
+            );
+            ("Custom · KB & local time", contextual.as_str())
+        }
         Page::Rules => ("Bulk selection · keep = mark all but one", {
             contextual = format!(
                 "Enter apply/open · {} scope · {} keep-one · {} help · Esc",
@@ -304,7 +345,11 @@ fn panel(f: &mut Frame, app: &mut App, area: Rect) -> String {
         ),
         Page::Actions => (
             "Operations on ALL marked paths",
-            "Enter plan · Esc back · Set keeper on an unmarked result first",
+            if app.config.current.tool.grouped() {
+                "Enter plan · Esc back · Set keeper on an unmarked result first"
+            } else {
+                "Enter plan · Esc back"
+            },
         ),
         Page::Transfer => ("Move / copy", {
             contextual = format!(
@@ -425,7 +470,7 @@ fn panel(f: &mut Frame, app: &mut App, area: Rect) -> String {
         let msg = match &app.draft {
             Some(Ok(d)) => d.summary.clone(),
             Some(Err(e)) => clean(&format!("{e:#}")),
-            None if page == Page::Rules && pos == 10 => {
+            None if page == Page::Rules && pos == app.presets().len() => {
                 "Enter to configure custom expressions".into()
             }
             None => "Calculating…".into(),
@@ -433,15 +478,22 @@ fn panel(f: &mut Frame, app: &mut App, area: Rect) -> String {
         f.render_widget(
             Paragraph::new(format!(
                 "{} · {}\n{msg}",
-                if app.protect {
+                if !app.config.current.tool.grouped() {
+                    "Individual items"
+                } else if app.protect {
                     "Keep one ON"
                 } else {
                     "WARNING: can mark ALL copies"
                 },
-                app.scope.map_or("All matching groups".into(), |g| format!(
-                    "Group {} only",
-                    g + 1
-                ))
+                app.scope.map_or(
+                    if app.config.current.tool.grouped() {
+                        "All matching groups"
+                    } else {
+                        "Filtered paths"
+                    }
+                    .into(),
+                    |g| format!("Group {} only", g + 1)
+                )
             ))
             .fg(WARM),
             summary,
@@ -496,7 +548,7 @@ pub fn render(f: &mut Frame, app: &mut App, preview: &mut Preview) {
         workspace(f, app, preview, content);
         let cfg = &app.config.settings;
         format!(
-            "{} scan  {} setup  {} mark  {} rules  {} actions  {} preview  {} help  {} quit",
+            "{} scan  {} setup  {} mark  {} rules  {} actions  {}  {} help  {} quit",
             cfg.key("scan"),
             cfg.key("settings"),
             if cfg.key("mark") == ' ' {
@@ -506,7 +558,11 @@ pub fn render(f: &mut Frame, app: &mut App, preview: &mut Preview) {
             },
             cfg.key("select"),
             cfg.key("actions"),
-            cfg.key("preview"),
+            if app.command_available("preview") {
+                format!("{} preview", cfg.key("preview"))
+            } else {
+                format!("{} details", cfg.key("details"))
+            },
             cfg.key("help"),
             cfg.key("quit")
         )
@@ -568,9 +624,13 @@ pub fn render(f: &mut Frame, app: &mut App, preview: &mut Preview) {
             f,
             prompt,
             format!(
-                "{} filter · {} keeper · {} details · {} palette · {} report · Tab tools",
+                "{} filter · {} · {} details · {} palette · {} report · Tab tools",
                 app.config.settings.key("filter"),
-                app.config.settings.key("keeper"),
+                if app.config.current.tool.grouped() {
+                    format!("{} keeper", app.config.settings.key("keeper"))
+                } else {
+                    format!("{} sort", app.config.settings.key("files"))
+                },
                 app.config.settings.key("details"),
                 app.config.settings.key("palette"),
                 app.config.settings.key("report")

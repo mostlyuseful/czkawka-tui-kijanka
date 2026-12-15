@@ -1,6 +1,6 @@
 # Kijanka
 
-A Linux terminal frontend for [Czkawka Core](https://github.com/qarmin/czkawka). This MVP scans for **content-hash duplicates** and lets you review, select and clean up copies. The other Krokiet tools are outside this build. See [the product specification](docs/spec.md).
+A Linux terminal frontend for [Czkawka Core](https://github.com/qarmin/czkawka). Find duplicates and review filesystem cleanup candidates over an ordinary SSH session. Full-content hashing remains the default. See [the product specification](docs/spec.md).
 
 ## Build and run
 
@@ -27,7 +27,21 @@ Kijanka runs in the foreground. Start it inside `tmux` or `screen` on the host i
 
 Use **Tab** to focus Tools (even at 80 columns), then **↑/↓** and **Enter** to open setup. **b** toggles the sidebar. You can also type **:hash** or **:sampled** and press Enter, or start with `--tool hash` or `--tool sampled`. Switching tools requires clearing marks and discards results, not files. The new tool never starts automatically unless you pass `--scan` on launch. Profiles save the tool and options; older `sampled = true/false` settings are migrated on save.
 
-## A first scan
+## Filesystem searches
+
+Choose a tool in the sidebar, enter its ID in the palette, or pass it to `--tool`. For example: `kijanka --tool big-files --scan /srv`. These searches **exclude** reference trees rather than requiring a matching original. **Space** marks an individual item, **a** opens filtered selection rules, **t** sorts, and **i** shows details. There may be **no other copy**. Review all marked paths, including hidden ones, before pressing **Y**.
+
+| Tool ID | Search and cleanup |
+| --- | --- |
+| `empty-files` | Zero bytes by default. Optional NUL-filled or non-graphic byte checks can include nonempty files, **including real non-ASCII text**. |
+| `big-files` | Largest or smallest nonempty files; set the count in setup (default 50). Core may choose any tied file at the cutoff. |
+| `temporary` | Edit Core's comma-separated suffixes; the reason shows the literal suffix that matched, not whether the file is in use. |
+| `empty-folders` | Always recursive. One row per empty tree, never the scan root. Review includes nested directories. Permanent deletion uses bottom-up empty-directory removal; cancellation can leave part of the tree. |
+| `invalid-symlinks` | Inspect the link text and resolution failure. Unverifiable or repaired links are skipped. Only the directory entry of the link can be removed. |
+
+Trash and permanent deletion are available for these five tools. Regular files can also be moved or copied. Changes to reviewed identity or metadata require a new scan. No automatic cleanup or permanent fallback.
+
+## A first duplicate scan
 
 1. In setup (`c`), highlight an include, reference or exclude row. Press **Enter** to type a path (Tab completes) or **b** to browse. In the browser, Enter enters a directory and Space chooses it. On an existing root use **r** to change its role or **d** to remove it from the list. Exclusion wins over reference, which wins over inclusion. When references are set, only groups with both a reference and an ordinary candidate appear. Never remove a reference to work around an access error.
 2. Review scan options. Sizes accept bytes or binary units such as `10K` and `1.5G`; extensions and path exclusion patterns are comma-separated, e.g. `jpg,png` and `*/build/*,*/.git/*`. Press **s** to review resolved roots and overlaps. Use the arrows to scroll, **Enter** to start, or **Esc** to go back. **x** cancels a scan and **w** shows effective roots, timings and warnings. Changing scan inputs requires rescanning before cleanup. `--scan` starts automatically after preflight; it never starts a cleanup.
@@ -83,6 +97,7 @@ Core's hash and prehash caches live under `$XDG_CACHE_HOME/kijanka` (default `~/
 
 ```sh
 mise run check           # formatting, Clippy, unit and integration tests
+bash tests/filesystem.sh # after build: disposable 80×24 tmux sessions for all five filesystem tools
 mise run test-ssh        # optional: unprivileged Linux, OpenSSH client/server, tmux and inotify-tools
 ```
 

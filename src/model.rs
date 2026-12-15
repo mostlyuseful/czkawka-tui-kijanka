@@ -17,6 +17,11 @@ pub enum Tool {
     #[default]
     Hash,
     Sampled,
+    EmptyFiles,
+    EmptyFolders,
+    BigFiles,
+    Temporary,
+    InvalidSymlinks,
 }
 
 impl Tool {
@@ -32,13 +37,28 @@ impl Tool {
         match self {
             Self::Hash => "Hash",
             Self::Sampled => "SAMPLED",
+            Self::EmptyFiles => "Empty files",
+            Self::EmptyFolders => "Empty folders",
+            Self::BigFiles => "Big files",
+            Self::Temporary => "Temporary",
+            Self::InvalidSymlinks => "Invalid symlinks",
         }
+    }
+
+    pub fn grouped(self) -> bool {
+        matches!(self, Self::Hash | Self::Sampled)
+    }
+
+    pub fn extensions(self) -> bool {
+        !matches!(self, Self::EmptyFolders | Self::Temporary)
     }
 
     pub fn operations(self) -> &'static [Operation] {
         use Operation::*;
         match self {
             Self::Hash | Self::Sampled => &[Trash, Transfer, Hardlink, Symlink, Delete],
+            Self::EmptyFiles | Self::BigFiles | Self::Temporary => &[Trash, Transfer, Delete],
+            Self::EmptyFolders | Self::InvalidSymlinks => &[Trash, Delete],
         }
     }
 }
@@ -129,6 +149,7 @@ pub struct Profile {
     pub max: u64,
     pub algorithm: Algorithm,
     pub tool: Tool,
+    pub filesystem: Filesystem,
     pub sample: Sampling,
     pub extensions: Vec<String>,
     pub exclude_extensions: Vec<String>,
@@ -153,6 +174,7 @@ impl Default for Profile {
             max: u64::MAX >> 1,
             algorithm: Algorithm::Blake3,
             tool: Tool::Hash,
+            filesystem: Filesystem::default(),
             sample: Sampling::default(),
             extensions: vec![],
             exclude_extensions: vec![],
@@ -167,6 +189,46 @@ impl Default for Profile {
         }
     }
 }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Filesystem {
+    pub limit: usize,
+    pub smallest: bool,
+    pub suffixes: Vec<String>,
+    pub nulls: bool,
+    pub non_graphic: bool,
+}
+
+impl Default for Filesystem {
+    fn default() -> Self {
+        Self {
+            limit: 50,
+            smallest: false,
+            suffixes: czkawka_core::tools::temporary::TemporaryParameters::default().extensions,
+            nulls: false,
+            non_graphic: false,
+        }
+    }
+}
+
+impl Filesystem {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.limit > 0 && self.limit <= i64::MAX as usize,
+            "Expected a positive result limit"
+        );
+        ensure!(
+            !self.suffixes.is_empty()
+                && self
+                    .suffixes
+                    .iter()
+                    .all(|s| !s.trim().is_empty() && *s == s.to_ascii_lowercase()),
+            "Enter nonempty lowercase temporary suffixes"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Criteria {
@@ -217,6 +279,11 @@ pub struct Group {
 pub enum Evidence {
     Hash(Algorithm),
     Sampled(Sampling),
+    EmptyFiles { nulls: bool, non_graphic: bool },
+    BigFiles { smallest: bool, limit: usize },
+    Temporary,
+    EmptyFolders,
+    InvalidSymlinks,
 }
 
 impl Default for Evidence {
@@ -230,6 +297,17 @@ impl Profile {
         match self.tool {
             Tool::Hash => Evidence::Hash(self.algorithm),
             Tool::Sampled => Evidence::Sampled(self.sample),
+            Tool::EmptyFiles => Evidence::EmptyFiles {
+                nulls: self.filesystem.nulls,
+                non_graphic: self.filesystem.non_graphic,
+            },
+            Tool::BigFiles => Evidence::BigFiles {
+                smallest: self.filesystem.smallest,
+                limit: self.filesystem.limit,
+            },
+            Tool::EmptyFolders => Evidence::EmptyFolders,
+            Tool::Temporary => Evidence::Temporary,
+            Tool::InvalidSymlinks => Evidence::InvalidSymlinks,
         }
     }
 }
@@ -239,6 +317,11 @@ impl Evidence {
         match self {
             Self::Hash(_) => Tool::Hash,
             Self::Sampled(_) => Tool::Sampled,
+            Self::EmptyFiles { .. } => Tool::EmptyFiles,
+            Self::BigFiles { .. } => Tool::BigFiles,
+            Self::EmptyFolders => Tool::EmptyFolders,
+            Self::Temporary => Tool::Temporary,
+            Self::InvalidSymlinks => Tool::InvalidSymlinks,
         }
     }
 
@@ -246,8 +329,24 @@ impl Evidence {
         match self {
             Self::Hash(algorithm) => format!("{algorithm:?}"),
             Self::Sampled(sample) => sample.label(),
+            Self::BigFiles { smallest, limit } => format!(
+                "{limit} {} files",
+                if smallest { "smallest" } else { "largest" }
+            ),
+            Self::EmptyFiles {
+                non_graphic: true, ..
+            } => "Empty + non-graphic bytes (may be text!)".into(),
+            Self::EmptyFiles { nulls: true, .. } => "Empty + NUL-filled files".into(),
+            _ => self.tool().label().into(),
         }
     }
+}
+
+/// Extra native evidence for entries that aren't ordinary regular files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Finding {
+    EmptyTree(Vec<(PathBuf, Stamp)>),
+    InvalidLink(PathBuf),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -255,6 +354,7 @@ pub struct Results {
     pub groups: Vec<Group>,
     pub references: Vec<PathBuf>,
     pub evidence: Evidence,
+    pub findings: std::collections::HashMap<PathBuf, Finding>,
     pub warnings: Vec<String>,
     pub timings: Vec<String>,
 }

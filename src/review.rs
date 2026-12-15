@@ -102,6 +102,9 @@ pub fn apply(
                 next.remove(path);
             }
         }
+        if !results.evidence.tool().grouped() {
+            continue;
+        }
         // Presets may change the keeper among targeted files. Other edits only
         // withhold a *new* mark, never undo an unrelated or hidden selection.
         let survivor = group

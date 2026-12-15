@@ -204,7 +204,19 @@ impl App {
             Field::Filter => (),
             Field::Option(i) => {
                 let p = &mut self.config.current;
-                if (5..=7).contains(&i) {
+                if matches!(i, 20 | 22) {
+                    let mut opts = p.filesystem.clone();
+                    if i == 20 {
+                        opts.limit = value.trim().parse().context("Expected a file count")?;
+                    } else {
+                        opts.suffixes = value
+                            .split(',')
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .collect();
+                    }
+                    opts.validate()?;
+                    p.filesystem = opts;
+                } else if (5..=7).contains(&i) {
                     let list = value
                         .split(',')
                         .map(str::trim)
@@ -326,7 +338,22 @@ impl App {
                 *v = list[(list.iter().position(|k| k == v).unwrap() + 1) % list.len()].into();
                 return Ok(());
             }
-            _ => return self.command("scan"),
+            19 => return self.command("scan"),
+            20 => p.filesystem.limit.to_string(),
+            21 => {
+                p.filesystem.smallest = !p.filesystem.smallest;
+                return Ok(());
+            }
+            22 => p.filesystem.suffixes.join(","),
+            23 => {
+                p.filesystem.nulls = !p.filesystem.nulls;
+                return Ok(());
+            }
+            24 => {
+                p.filesystem.non_graphic = !p.filesystem.non_graphic;
+                return Ok(());
+            }
+            _ => bail!("Unknown option"),
         };
         self.edit(
             if i == 13 {
@@ -497,7 +524,10 @@ impl App {
                 _ => (),
             },
             Page::Custom | Page::Rules => match k {
-                Key::Char(c) if c == bindings.key("selection_scope") => {
+                Key::Char(c)
+                    if self.config.current.tool.grouped()
+                        && c == bindings.key("selection_scope") =>
+                {
                     self.scope = if self.scope.is_some() {
                         None
                     } else {
@@ -505,7 +535,10 @@ impl App {
                     };
                     self.refresh_suggestion();
                 }
-                Key::Char(c) if c == bindings.key("selection_override") => {
+                Key::Char(c)
+                    if self.config.current.tool.grouped()
+                        && c == bindings.key("selection_override") =>
+                {
                     if self.protect {
                         self.ask(Confirm::Override);
                     } else {
@@ -513,7 +546,7 @@ impl App {
                         self.refresh_suggestion();
                     }
                 }
-                Key::Enter if page == Page::Rules && pos == 10 => {
+                Key::Enter if page == Page::Rules && pos == self.presets().len() => {
                     self.open(Page::Custom);
                     self.refresh_suggestion();
                 }
@@ -583,7 +616,7 @@ impl App {
                 self.back();
                 match cmd {
                     Command::Workspace(id) => self.command(id)?,
-                    Command::Preset(i) => {
+                    Command::Preset(i, _) => {
                         self.command("select")?;
                         self.panels.last_mut().unwrap().pos = i;
                         self.refresh_suggestion();
@@ -626,6 +659,7 @@ impl App {
         Ok(())
     }
     fn command(&mut self, cmd: &str) -> Result<()> {
+        ensure!(self.command_available(cmd), "Unavailable for this tool");
         match cmd {
             "quit" => {
                 if self.job.is_some() {
@@ -717,7 +751,12 @@ impl App {
                 self.reindex();
             }
             "files" => {
-                self.table.query.files = (self.table.query.files + 1) % 3;
+                self.table.query.files = (self.table.query.files + 1)
+                    % if self.config.current.tool.grouped() {
+                        3
+                    } else {
+                        5
+                    };
                 self.reindex();
             }
             "aliases" => {
@@ -773,7 +812,7 @@ impl App {
         match k {
             Key::Tab | Key::BackTab => {
                 let mut panes = vec![Focus::Results];
-                if self.preview {
+                if self.preview && self.command_available("preview") {
                     panes.push(Focus::Preview);
                 }
                 if self.sidebar {

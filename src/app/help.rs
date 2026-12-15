@@ -10,8 +10,12 @@ impl App {
                 format!(
                     "{} Enter edits the path; {} browses.",
                     [
-                        "Search this directory for copies.",
-                        "Protect originals. Only show copies matching a reference file.",
+                        "Search this directory.",
+                        if self.config.current.tool.grouped() {
+                            "Protect originals. Only show copies matching a reference file."
+                        } else {
+                            "Exclude and protect this entire subtree."
+                        },
                         "Skip this entire subtree, even inside a reference directory.",
                     ][r],
                     self.config.settings.key("setup_browse")
@@ -39,7 +43,12 @@ impl App {
             "Random interior blocks plus both ends. Default: 16.",
             "Bytes per sample, from 1B to 64M. Default: 1M.",
             "Choose terminal graphics. Default: auto. Use text to disable graphics.",
-            "Find duplicates without modifying files.",
+            "Find matches without modifying files.",
+            "Number of nonempty files to return. Default: 50.",
+            "Select the smallest nonempty files instead of the largest.",
+            "Comma-separated suffixes, matched literally at the end of the name. ASCII case is ignored. Example: .tmp,~,thumbs.db",
+            "Include nonempty files made entirely of NUL bytes. These are not zero-byte files.",
+            "Include nonempty files without printable ASCII other than spaces. Warning: this can include real non-ASCII text!",
         ];
         let title = match i {
             18 => "Preview",

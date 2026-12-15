@@ -106,7 +106,7 @@ pub enum Focus {
     Preview,
 }
 pub const ROLES: [&str; 3] = ["Include", "Reference", "Exclude"];
-const OPTIONS: [&str; 18] = [
+const OPTIONS: &[&str] = &[
     "Recursive",
     "One filesystem",
     "Minimum bytes",
@@ -125,6 +125,13 @@ const OPTIONS: [&str; 18] = [
     "Probabilistic search",
     "Interior blocks N",
     "Bytes per block M",
+    "Preview on next launch",
+    "Start scan",
+    "File limit",
+    "Smallest first",
+    "Temporary suffixes",
+    "Also NUL-filled files",
+    "Also non-graphic bytes",
 ];
 const CRITERIA: [&str; 5] = [
     "Full path  *backup*",
@@ -136,7 +143,7 @@ const CRITERIA: [&str; 5] = [
 #[derive(Clone, Copy)]
 enum Command {
     Workspace(&'static str),
-    Preset(usize),
+    Preset(usize, &'static str),
     Custom,
     Operation(Operation, &'static str),
     Switch(Tool),
@@ -147,7 +154,7 @@ impl Command {
         match self {
             Self::Workspace(id) | Self::Operation(_, id) => id.into(),
             Self::Switch(tool) => tool.id(),
-            Self::Preset(i) => PRESETS[i].0.into(),
+            Self::Preset(_, name) => name.into(),
             Self::Custom => "custom".into(),
         }
     }
@@ -614,7 +621,13 @@ impl App {
                         .cloned(),
                 );
                 self.report.extend(roots);
-                self.note = if table.rows.is_empty() {
+                self.note = if !table.data.evidence.tool().grouped() {
+                    let count = table.data.groups.len();
+                    format!(
+                        "Scan complete · {count} item{}",
+                        if count == 1 { "" } else { "s" }
+                    )
+                } else if table.rows.is_empty() {
                     "No duplicates found".into()
                 } else {
                     format!(
@@ -643,7 +656,12 @@ impl App {
                 self.open(Page::Report);
                 let count = self.table.data.groups.len();
                 self.note = format!(
-                    "Batch ended · {count} group{} left · rescan to discover new paths",
+                    "Batch ended · {count} {}{} left · rescan to discover new paths",
+                    if self.config.current.tool.grouped() {
+                        "group"
+                    } else {
+                        "item"
+                    },
                     if count == 1 { "" } else { "s" }
                 );
             }
@@ -652,9 +670,16 @@ impl App {
                 plan.lines.insert(
                     1,
                     format!(
-                        "{} hidden marks included · Esc to edit · {} sets keeper in results",
+                        "{} hidden marks included · Esc to edit{}",
                         self.table.hidden,
-                        self.config.settings.key("keeper")
+                        if self.config.current.tool.grouped() {
+                            format!(
+                                " · {} sets keeper in results",
+                                self.config.settings.key("keeper")
+                            )
+                        } else {
+                            String::new()
+                        }
                     ),
                 );
                 if self.table.hidden > 0 {
@@ -822,9 +847,28 @@ impl App {
     fn reindex(&mut self) {
         self.reindex_at = Some(Instant::now() + Duration::from_millis(55));
     }
+    pub fn presets(&self) -> &'static [(&'static str, Rule)] {
+        if self.config.current.tool.grouped() {
+            &PRESETS
+        } else {
+            &PRESETS[7..]
+        }
+    }
+
+    pub fn command_available(&self, id: &str) -> bool {
+        let tool = self.config.current.tool;
+        match id {
+            "keeper" | "aliases" | "groups" | "next" | "previous" | "selection_scope"
+            | "selection_override" => tool.grouped(),
+            "trash" => tool.operations().contains(&Operation::Trash),
+            "preview" | "image" => !matches!(tool, Tool::InvalidSymlinks | Tool::EmptyFolders),
+            _ => true,
+        }
+    }
+
     fn rule(&self) -> Option<Rule> {
         match self.page() {
-            Some(Page::Rules) => PRESETS.get(self.pos()).map(|x| x.1.clone()),
+            Some(Page::Rules) => self.presets().get(self.pos()).map(|x| x.1.clone()),
             Some(Page::Custom) => {
                 let mut c = self.config.current.custom.clone();
                 if let Some(Editor {
@@ -898,19 +942,23 @@ impl App {
     }
     fn palette_entries(&self) -> Vec<(Command, String)> {
         let needle = self.palette.to_lowercase();
-        let global = COMMANDS.iter().map(|&(cmd, _, desc)| {
-            let key = self.config.settings.key(cmd);
-            let label = if key == ' ' {
-                "Space".into()
-            } else {
-                key.to_string()
-            };
-            (Command::Workspace(cmd), format!("{label:<7} {desc}"))
-        });
-        let rules = PRESETS
+        let global = COMMANDS
+            .iter()
+            .filter(|(id, _, _)| self.command_available(id))
+            .map(|&(cmd, _, desc)| {
+                let key = self.config.settings.key(cmd);
+                let label = if key == ' ' {
+                    "Space".into()
+                } else {
+                    key.to_string()
+                };
+                (Command::Workspace(cmd), format!("{label:<7} {desc}"))
+            });
+        let rules = self
+            .presets()
             .iter()
             .enumerate()
-            .map(|(i, (desc, _))| (Command::Preset(i), format!("Select  {desc}")));
+            .map(|(i, (desc, _))| (Command::Preset(i, desc), format!("Select  {desc}")));
         let tools = Tool::all()
             .iter()
             .map(|&tool| (Command::Switch(tool), format!("Tool    {}", tool.label())));
@@ -942,7 +990,7 @@ impl App {
         };
         let mut lines: Vec<_> = config::PANEL_KEYS
             .iter()
-            .filter(|(id, _, _)| id.starts_with(prefix))
+            .filter(|(id, _, _)| id.starts_with(prefix) && self.command_available(id))
             .map(|(id, _, desc)| format!("{}  {desc}", self.config.settings.key(id)))
             .collect();
         lines.push("↑↓ / jk navigate · Enter activate · Esc back".into());
@@ -956,6 +1004,11 @@ impl App {
                 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
             ],
             Tool::Sampled => &[0, 1, 2, 3, 5, 6, 7, 8, 9, 11, 13, 14, 15, 16, 17, 18, 19],
+            Tool::EmptyFiles => &[0, 1, 5, 6, 7, 23, 24, 18, 19],
+            Tool::BigFiles => &[0, 1, 5, 6, 7, 20, 21, 18, 19],
+            Tool::Temporary => &[0, 1, 7, 22, 18, 19],
+            Tool::EmptyFolders => &[1, 7, 19],
+            Tool::InvalidSymlinks => &[0, 1, 5, 6, 7, 19],
         }
     }
     pub fn items(&self) -> Vec<String> {
@@ -986,12 +1039,15 @@ impl App {
                     check(p.tool == Tool::Sampled).into(),
                     p.sample.blocks.to_string(),
                     p.sample.block_bytes.to_string(),
+                    self.config.settings.protocol.clone(),
+                    String::new(),
+                    p.filesystem.limit.to_string(),
+                    check(p.filesystem.smallest).into(),
+                    p.filesystem.suffixes.join(","),
+                    check(p.filesystem.nulls).into(),
+                    check(p.filesystem.non_graphic).into(),
                 ];
                 lines.extend(self.options().iter().map(|&i| match i {
-                    18 => format!(
-                        "Preview on next launch    {}",
-                        self.config.settings.protocol
-                    ),
                     19 => "Start scan".into(),
                     _ => format!("{:<25} {}", OPTIONS[i], vals[i]),
                 }));
@@ -1006,7 +1062,8 @@ impl App {
                         .map(|(name, profile)| format!("{name} · {}", profile.tool.label())),
                 )
                 .collect(),
-            Page::Rules => PRESETS
+            Page::Rules => self
+                .presets()
                 .iter()
                 .map(|x| x.0.to_string())
                 .chain(["Custom Select / Unselect…".into()])

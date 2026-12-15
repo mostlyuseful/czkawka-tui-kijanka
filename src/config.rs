@@ -179,6 +179,9 @@ impl Settings {
             .chain([("last", &self.last)])
         {
             valid_name(name)?;
+            p.filesystem
+                .validate()
+                .with_context(|| format!("{name}.filesystem"))?;
             p.sample
                 .validate()
                 .with_context(|| format!("{name}.sample"))?;
