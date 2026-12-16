@@ -3,10 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(awk -F '"' '/^version = "/ {print $2; exit}' Cargo.toml)
-if bash scripts/package.sh "v$version-invalid"; then
+if error=$(bash scripts/package.sh "v$version-invalid" 2>&1); then
     echo 'Accepted a mismatched release tag' >&2
     exit 1
 fi
+grep -Fq 'Expected release tag' <<<"$error"
 cd dist
 sha256sum --check SHA256SUMS
 arch="kijanka-$version-1-x86_64.pkg.tar.zst"
@@ -36,11 +37,18 @@ for tree in "$work"/{arch,deb}/usr/share/doc/kijanka "$src"; do
     for path in README.md LICENSE tests/ssh.sh .github/workflows/release.yml packaging/arch/PKGBUILD packaging/debian/build.sh; do
         cmp "$path" "$tree/$path"
     done
-    find docs -type f \( -name '*.md' -o -name '*.png' -o -name '*.svg' \) -print0 |
+    git ls-files -z -- 'docs/*.md' docs/kijanka.{png,svg} |
         while IFS= read -r -d '' path; do cmp "$path" "$tree/$path"; done
 done
-for path in tests/*.{sh,rs} scripts/package.sh packaging/{Dockerfile,*.sh} Cargo.{toml,lock} mise.toml .pre-commit-config.yaml; do
-    cmp "$path" "$src/$path"
+git ls-files -z -- 'src/*.rs' 'tests/*.sh' 'tests/*.rs' scripts/package.sh \
+    packaging/{Dockerfile,*.sh} Cargo.{toml,lock} mise.toml .pre-commit-config.yaml |
+    while IFS= read -r -d '' path; do cmp "$path" "$src/$path"; done
+# Catch extra inputs too, including ignored files accidentally picked up locally.
+for dir in src docs tests; do
+    (cd "$src" && find "$dir" -type f -print0) | LC_ALL=C sort -z > "$work/actual"
+    git ls-files -z -- "$dir/*.rs" "$dir/*.sh" "$dir/*.md" "$dir/kijanka.png" "$dir/kijanka.svg" |
+        LC_ALL=C sort -z > "$work/expected"
+    cmp "$work/expected" "$work/actual"
 done
 test -s "$src/THIRD-PARTY.txt"
 test -s "$src/.cargo/config.toml"

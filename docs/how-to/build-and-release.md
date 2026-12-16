@@ -8,7 +8,7 @@ Use a local Docker Engine with Buildx and an amd64 builder. Allow several GiB fo
 
 The script uses [PKGBUILD](../../packaging/arch/PKGBUILD) with non-root `makepkg` and [dpkg-deb](../../packaging/debian/build.sh) on Debian 13. It installs, smoke-tests and removes each package inside its build container, not on the host. Find both packages, a source archive and `SHA256SUMS` in `dist/`. Repeat builds replace outputs of the same version. Verify all three with `(cd dist && sha256sum --check SHA256SUMS)`. Run `bash tests/packages.sh` for additional metadata and tag checks (requires `bsdtar` and `dpkg-deb`).
 
-Use the local default builder. Check free space first. Inspect the inputs before building: matching files under `docs/`, `src/` and `tests/` can be included even if untracked. Keep private fixtures outside them.
+Use the local default builder. Check free space first. Build from a clean Git checkout: staged, unstaged or untracked changes stop the build. The lockfile and allowlisted build inputs come from the same commit, never ignored files. Review tracked files before tagging. For a source archive without Git metadata use the rebuild procedure below.
 
 For version 0.1.0, expect these assets:
 
