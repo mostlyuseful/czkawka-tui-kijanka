@@ -15,9 +15,15 @@ If startup fails with `--scan` or `--profile`, launch without either flag. Inval
 - For *Invalid included directory*, check the path on the scan host with `ls -ld -- /path/to/root`. Check the mount and your access to each parent. Restore access or correct the path in **c**. Never drop a reference to bypass an access error.
 - For skipped regular files, look for permission errors or unsupported system calls. Check `uname -r` and ask the host administrator whether the environment supports `openat2` and mount IDs from `statx`. Scanning as root is not a substitute.
 - For *No duplicates found*, clear the results filter and check **c** for inherited references, exclusions, recursion, extensions and byte limits. With references, duplicate groups need both roles. Multiple names of one inode alone aren't a duplicate group.
-- For stale matches, disable *Use hash cache* or *Core media cache* and rescan. If cache storage is unsafe, inspect the reported path and ownership. Similar Videos and Video Optimizer need safe thumbnail storage even with result caching off.
+- For stale matches, disable *Use hash cache* or *Core media cache* and rescan.
 
 Press **s** and check the resolved roots before **Enter**. Look for fewer warnings in **w**; [try the isolated pair](../tutorials/first-duplicate-scan.md) to distinguish a setup issue from a dataset with no matches.
+
+## Unsafe cache directory
+
+Kijanka creates `$XDG_CACHE_HOME/kijanka` (default `~/.cache/kijanka`) and its `video_thumbnails` directory with mode `0700`. Both must belong to the user running Kijanka. Kijanka won't change existing permissions. Other scans can continue without an unsafe result cache, but Similar Videos and Video Optimizer require safe thumbnail storage even with caching off.
+
+Close Kijanka and inspect the reported directory with `ls -ld -- /path/to/directory`. If it's your own trusted cache and only the permissions are wrong, run `chmod 700 -- /path/to/directory` on that directory only. Don't follow links or change ownership of unfamiliar files. If you're unsure who could have written there, set `XDG_CACHE_HOME` to a new, private absolute location outside the scan and reference trees. Restart and rescan to rebuild the cache.
 
 ## Missing video tools or blank previews
 

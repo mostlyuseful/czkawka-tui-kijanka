@@ -5,7 +5,7 @@ use kijanka::{
 };
 use std::{
     env, fs,
-    os::unix::fs::symlink,
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::Path,
     process::Command,
     sync::{
@@ -236,6 +236,69 @@ fn cache_and_hash() {
         "{:?}",
         recovered.warnings
     );
+}
+
+#[test]
+fn private_cache_and_thumbnail_storage() {
+    if !isolated("private_cache_and_thumbnail_storage") {
+        return;
+    }
+    fs::create_dir("data").unwrap();
+    let mut p = Profile {
+        include: vec!["data".into()],
+        tool: Tool::SimilarVideos,
+        cache: false,
+        ..Profile::default()
+    };
+    scan::preflight(&p).unwrap();
+    let cache = Path::new("cache/kijanka");
+    let thumbnails = cache.join("video_thumbnails");
+    for dir in [cache, &thumbnails] {
+        let m = dir.symlink_metadata().unwrap();
+        assert_eq!(m.mode() & 0o777, 0o700);
+        assert_eq!(m.uid(), rustix::process::geteuid().as_raw());
+    }
+    for dir in [&thumbnails, cache] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o750)).unwrap();
+        for tool in [Tool::SimilarVideos, Tool::VideoOptimizer] {
+            p.tool = tool;
+            let error = scan::preflight(&p).unwrap_err();
+            assert!(format!("{error:#}").contains("0700"), "{error:#}");
+        }
+        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o750);
+    }
+}
+
+#[test]
+fn unsafe_cache_is_not_repaired_or_used() {
+    if !isolated("unsafe_cache_is_not_repaired_or_used") {
+        return;
+    }
+    fs::create_dir("data").unwrap();
+    for file in ["data/a", "data/b"] {
+        fs::write(file, [42; 8192]).unwrap();
+    }
+    let cache = Path::new("cache/kijanka");
+    fs::create_dir_all(cache).unwrap();
+    fs::set_permissions(cache, fs::Permissions::from_mode(0o755)).unwrap();
+    for tool in [Tool::Hash, Tool::Sampled] {
+        let p = Profile {
+            include: vec!["data".into()],
+            tool,
+            min: 1,
+            cache_min: 1,
+            ..Profile::default()
+        };
+        let (r, _) = run(&p);
+        assert_eq!(r.groups.len(), 1, "{:?}", r.warnings);
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("Cache disabled") && w.contains("0700"))
+        );
+        assert_eq!(cache.metadata().unwrap().mode() & 0o777, 0o755);
+        assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
+    }
 }
 
 #[test]

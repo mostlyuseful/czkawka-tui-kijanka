@@ -215,6 +215,7 @@ impl Cache {
             Mode::empty(),
             ResolveFlags::NO_SYMLINKS,
         )?);
+        crate::scan::check_cache_permissions(&dir, &fd.metadata()?)?;
         use std::os::fd::AsRawFd;
         let pinned = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
         let mut temp = tempfile::NamedTempFile::new_in(&pinned)?;

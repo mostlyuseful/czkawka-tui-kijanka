@@ -28,7 +28,7 @@ use std::{
 };
 use std::{
     fs, io,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock,
@@ -40,18 +40,14 @@ use std::{
 // Core's path setter can only run once. Don't share or truncate another
 // frontend's cache via a process-wide Czkawka override.
 static CACHE: LazyLock<Result<(PathBuf, (u64, u64))>> = LazyLock::new(|| {
-    for key in ["CZKAWKA_CACHE_PATH", "CZKAWKA_CONFIG_PATH"] {
-        ensure!(
-            std::env::var_os(key).is_none_or(|v| v.is_empty()),
-            "unset {key} to use Kijanka's private cache"
-        );
-    }
     let status = set_config_cache_path("kijanka", "kijanka");
     ensure!(status.warnings.is_empty(), "{}", status.warnings.join("; "));
     let dir = get_config_cache_path()
         .context("missing cache location")?
         .cache_folder;
-    let m = dir.metadata().context("cannot resolve cache directory")?;
+    let m = dir
+        .symlink_metadata()
+        .context("cannot resolve cache directory")?;
     Ok((dir, (m.dev(), m.ino())))
 });
 
@@ -83,23 +79,52 @@ fn roots(role: &str, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
+pub(crate) fn check_cache_permissions(path: &Path, m: &fs::Metadata) -> Result<()> {
+    ensure!(
+        m.is_dir() && m.uid() == rustix::process::geteuid().as_raw() && m.mode() & 0o777 == 0o700,
+        "unsafe cache directory {}: expected current user ownership and mode 0700",
+        show(path)
+    );
+    Ok(())
+}
+
+fn private_cache_dir(path: &Path, protected: &[PathBuf]) -> Result<fs::Metadata> {
+    crate::actions::check_storage(path, protected)?;
+    // Set the mode at mkdir, never chmod an existing (possibly shared) directory.
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    crate::actions::check_storage(path, protected)?;
+    let m = path.symlink_metadata()?;
+    check_cache_permissions(path, &m)?;
+    Ok(m)
+}
+
 fn cache_dir(profile: &Profile, protected: &[PathBuf]) -> Result<PathBuf> {
-    // Core creates both directories at initialization and subsequently
-    // opens its original (not canonicalized) cache path on each save.
+    for key in ["CZKAWKA_CACHE_PATH", "CZKAWKA_CONFIG_PATH"] {
+        ensure!(
+            std::env::var_os(key).is_none_or(|v| v.is_empty()),
+            "unset {key} to use Kijanka's private cache"
+        );
+    }
+    // Pre-create the private directory before Core can use create_dir_all.
+    // Core opens the original (not canonicalized) path on each save.
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    for (variable, default) in [("XDG_CACHE_HOME", ".cache"), ("XDG_CONFIG_HOME", ".config")] {
+    let location = |variable: &str, default: &str| -> Result<PathBuf> {
         let base = std::env::var_os(variable)
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| home.as_ref().map(|h| h.join(default)))
             .context("missing XDG base")?;
-        crate::actions::check_storage(&base.join("kijanka"), protected)?;
-    }
+        Ok(base.join("kijanka"))
+    };
+    crate::actions::check_storage(&location("XDG_CONFIG_HOME", ".config")?, protected)?;
+    let expected = location("XDG_CACHE_HOME", ".cache")?;
+    let m = private_cache_dir(&expected, protected)?;
     let (dir, identity) = CACHE.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
-    crate::actions::check_storage(dir, protected)?;
-    let m = dir.metadata()?;
     ensure!(
-        (m.dev(), m.ino()) == *identity,
+        dir == &expected && (m.dev(), m.ino()) == *identity,
         "cache directory was replaced"
     );
     if matches!(profile.tool, Tool::SimilarVideos | Tool::VideoOptimizer) {
@@ -142,21 +167,15 @@ fn cache_dir(profile: &Profile, protected: &[PathBuf]) -> Result<PathBuf> {
 // thumbnail generation is off. Do not let that write follow a link.
 fn check_thumbnail_storage(dir: &Path, protected: &[PathBuf]) -> Result<()> {
     let path = dir.join(czkawka_core::common::video_utils::VIDEO_THUMBNAILS_SUBFOLDER);
-    crate::actions::check_storage(&path, protected)?;
-    match fs::read_dir(&path) {
-        Ok(entries) => {
-            for entry in entries {
-                let item = entry?;
-                let metadata = fs::symlink_metadata(item.path())?;
-                ensure!(
-                    metadata.is_file() && metadata.nlink() == 1,
-                    "unsafe thumbnail cache entry {}",
-                    show(&item.path())
-                );
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e.into()),
+    private_cache_dir(&path, protected)?;
+    for entry in fs::read_dir(&path)? {
+        let item = entry?;
+        let metadata = fs::symlink_metadata(item.path())?;
+        ensure!(
+            metadata.is_file() && metadata.nlink() == 1,
+            "unsafe thumbnail cache entry {}",
+            show(&item.path())
+        );
     }
     Ok(())
 }
