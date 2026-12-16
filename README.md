@@ -1,5 +1,7 @@
 # Kijanka
 
+<img src="docs/kijanka.png" width="816" alt="Smiling ASCII tadpole beside the Kijanka — Czkawka TUI wordmark">
+
 A Linux terminal frontend for [Czkawka Core](https://github.com/qarmin/czkawka). Scan for duplicates, inspect files, compare media and review cleanup or conversion over an ordinary SSH session. Full-content hashing remains the default. See [the product specification](docs/spec.md).
 
 ## Build and run
