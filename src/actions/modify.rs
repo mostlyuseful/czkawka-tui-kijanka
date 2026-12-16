@@ -1,5 +1,7 @@
 //! Transform private copies only. Never hand a decoder an original as
 //! writable output. Publication uses the already-open source directory.
+mod jxl;
+
 use super::*;
 use crate::{child, model::OptimizeOptions};
 use czkawka_core::tools::{
@@ -69,7 +71,7 @@ pub(super) fn destination(source: &Member, finding: &Finding) -> Result<(PathBuf
             ensure!(
                 matches!(
                     ext.to_ascii_lowercase().as_str(),
-                    "jpg" | "jpeg" | "jfif" | "png" | "webp" | "tif" | "tiff"
+                    "jpg" | "jpeg" | "jfif" | "png" | "webp" | "tif" | "tiff" | "jxl"
                 ),
                 "cannot independently verify this image format"
             );
@@ -108,12 +110,17 @@ pub(super) fn destination(source: &Member, finding: &Finding) -> Result<(PathBuf
     }
 }
 
-fn pixels(path: &Path) -> Result<blake3::Hash> {
-    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+fn image_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16384);
     limits.max_image_height = Some(16384);
     limits.max_alloc = Some(256 << 20);
+    limits
+}
+
+fn pixels(path: &Path) -> Result<blake3::Hash> {
+    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    let limits = image_limits();
     // Do not validate just the first frame and silently lose other images.
     let open = || File::open(path).map(BufReader::new);
     let single = match reader.format() {
@@ -143,20 +150,33 @@ fn pixels(path: &Path) -> Result<blake3::Hash> {
     Ok(h.finalize())
 }
 
-fn metadata(path: &Path) -> Result<Vec<ExifTag>> {
+fn inspect_image(path: &Path, stop: &Stop) -> Result<(Vec<ExifTag>, blake3::Hash)> {
+    running(stop)?;
     let data = fs::read(path)?;
     std::panic::catch_unwind(|| -> Result<_> {
+        // Private stage names carry no extension. Validate the actual format
+        // on both sides of the edit, not just the reviewed filename.
         let ext = FileExtension::auto_detect(&mut io::Cursor::new(&data))
             .context("unknown image format")?;
+        let jxl = if ext == FileExtension::JXL {
+            Some(jxl::pixels(&data, stop).context("JPEG XL validation failed")?)
+        } else {
+            None
+        };
         let meta = Metadata::new_from_vec(&data, ext)?;
-        Ok((&meta).into_iter().cloned().collect())
+        drop(data);
+        let digest = match jxl {
+            Some(digest) => digest,
+            None => pixels(path)?,
+        };
+        Ok(((&meta).into_iter().cloned().collect(), digest))
     })
-    .map_err(|_| anyhow::anyhow!("EXIF validation failed"))?
+    .map_err(|_| anyhow::anyhow!("image or EXIF validation failed"))?
 }
 
 fn clean_tags(path: &Path, tags: &[(u16, String)], stop: &Stop) -> Result<()> {
     let key = |t: &ExifTag| (t.as_u16(), exif_tag_group_to_string(t.get_group()));
-    let mut retained = metadata(path)?;
+    let (mut retained, digest) = inspect_image(path, stop)?;
     ensure!(
         !tags.is_empty()
             && tags
@@ -165,12 +185,11 @@ fn clean_tags(path: &Path, tags: &[(u16, String)], stop: &Stop) -> Result<()> {
         "EXIF selection changed"
     );
     retained.retain(|entry| !tags.contains(&key(entry)));
-    let digest = pixels(path)?;
     running(stop)?;
     let count = clean_exif_tags(path.to_str().context("invalid stage path")?, tags, true)
         .map_err(anyhow::Error::msg)?;
     ensure!(count > 0, "no tags removed");
-    let after = metadata(path)?;
+    let (after, output_digest) = inspect_image(path, stop)?;
     ensure!(
         after.iter().all(|entry| !tags.contains(&key(entry))),
         "requested tags still present"
@@ -182,7 +201,10 @@ fn clean_tags(path: &Path, tags: &[(u16, String)], stop: &Stop) -> Result<()> {
             "retained EXIF tag changed or missing"
         );
     }
-    ensure!(digest == pixels(path)?, "decoded pixels changed");
+    ensure!(
+        digest == output_digest,
+        "decoded pixels or image data changed"
+    );
     Ok(())
 }
 
