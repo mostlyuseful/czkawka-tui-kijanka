@@ -10,23 +10,63 @@ jobs:
   packages:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      manifest: ${{ steps.verify.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install: false
+          cache: false
+      - name: Install verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libarchive-tools
+          mise install rust
+          mise exec rust -- cargo install cargo-audit --version 0.22.0 --locked
+      - name: Audit and build both packages
+        run: mise run package -- "$GITHUB_REF_NAME"
+      - name: Verify packages and record checksum manifest digest
+        id: verify
+        run: |
+          bash tests/packages.sh
+          echo "manifest=$(sha256sum dist/SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: release-packages
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
-      - uses: jdx/mise-action@v3
-        with:
-          install: false
-      - name: Build and verify both packages
-        run: mise run package -- "$GITHUB_REF_NAME"
-      - name: Publish verified packages and source
+          artifact-ids: ${{ needs.packages.outputs.artifact }}
+          merge-multiple: true
+          path: dist
+      - name: Verify transferred artifacts and publish only the expected files
+        working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ needs.packages.outputs.manifest }}
         run: |
-          cd dist
-          sha256sum --check SHA256SUMS
+          set -euo pipefail
+          [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $MANIFEST =~ ^[0-9a-f]{64}$ ]]
+          version=${GITHUB_REF_NAME#v}
+          files=("kijanka-$version-1-x86_64.pkg.tar.zst" "kijanka_${version}-1_amd64.deb" "kijanka-$version-source.tar.gz")
+          printf '%s  SHA256SUMS\n' "$MANIFEST" | sha256sum --check -
+          sha256sum "${files[@]}" | cmp - SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes --title "Kijanka $GITHUB_REF_NAME" \
-            ./*.pkg.tar.zst ./*.deb ./*-source.tar.gz SHA256SUMS
+            "${files[@]}" SHA256SUMS

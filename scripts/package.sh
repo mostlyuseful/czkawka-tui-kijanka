@@ -17,6 +17,11 @@ if [[ -n $status ]]; then
     echo 'Release builds require a clean Git working tree (including untracked files)' >&2
     exit 1
 fi
+image=$(git show "$revision:packaging/Dockerfile" | awk '/^FROM rust:/ {print $2}')
+if [[ $image != "rust:$rust-slim-trixie@"* || ! ${image#*@} =~ ^sha256:[a-f0-9]{64}$ ]]; then
+    echo "Expected a Rust $rust image matching mise.toml" >&2
+    exit 1
+fi
 # A failed or unavailable RustSec check must stop both local and CI releases.
 git show "$revision:Cargo.lock" | cargo audit --file -
 mkdir -p dist
@@ -29,7 +34,7 @@ git archive --format=tar "$revision" -- \
     packaging/{Dockerfile,notices.sh,install-docs.sh,arch/PKGBUILD,debian/build.sh} \
     'src/*.rs' 'docs/*.md' docs/kijanka.{png,svg} 'tests/*.rs' 'tests/*.sh' |
     docker buildx build --builder default --platform linux/amd64 --progress plain \
-        --build-arg "VERSION=$version" --build-arg "RUST_IMAGE=rust:$rust-slim-trixie" \
+        --build-arg "VERSION=$version" \
         --file packaging/Dockerfile --output "type=local,dest=$stage" -
 files=("kijanka-$version-1-x86_64.pkg.tar.zst" "kijanka_${version}-1_amd64.deb" "kijanka-$version-source.tar.gz")
 (

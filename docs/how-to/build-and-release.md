@@ -4,7 +4,7 @@
 
 Run `mise run package` from the checkout, or `bash scripts/package.sh` without mise. Install Cargo Audit with `cargo install cargo-audit --version 0.22.0 --locked`. Each build runs `cargo audit` before Docker, even if the dependency hook didn't run. A failed advisory refresh or vulnerability finding stops the build. Run `mise run audit` to diagnose; resolve advisories in the locked dependency graph before retrying.
 
-Use a local Docker Engine with Buildx and an amd64 builder. Allow several GiB for image layers, vendored crates and two release builds. The first build downloads official Rust/Debian and Arch images and the dependencies in `Cargo.lock`. Compilation then runs without network access.
+Use a local Docker Engine with Buildx and an amd64 builder. Allow several GiB for image layers, vendored crates and two release builds. The first build downloads digest-pinned official Rust/Debian and Arch images and the dependencies in `Cargo.lock`. Compilation then runs without network access.
 
 The script uses [PKGBUILD](../../packaging/arch/PKGBUILD) with non-root `makepkg` and [dpkg-deb](../../packaging/debian/build.sh) on Debian 13. It installs, smoke-tests and removes each package inside its build container, not on the host. Find both packages, a source archive and `SHA256SUMS` in `dist/`. Repeat builds replace outputs of the same version. Verify all three with `(cd dist && sha256sum --check SHA256SUMS)`. Run `bash tests/packages.sh` for additional metadata and tag checks (requires `bsdtar` and `dpkg-deb`).
 
@@ -38,8 +38,10 @@ The [release workflow](../../.github/workflows/release.yml) runs the same task o
 
 1. Check the version and lockfile in the reviewed revision. A negative check, `bash scripts/package.sh v0.1.0-invalid`, should fail with *Expected release tag* before Docker starts.
 2. Run the matching local build and checks above. This creates no tag. Inspect all four outputs before authorizing publication.
-3. Only when ready to publish, have an authorized maintainer push the exact matching version tag to the intended GitHub repository. The job needs Actions enabled and `contents: write`. It rechecks sums, then uses `gh release create --verify-tag --generate-notes` with the four assets.
+3. Only when ready to publish, have an authorized maintainer push the exact matching version tag to the intended GitHub repository. The build job has read-only repository access. A separate `contents: write` job downloads that run's artifact by ID without checking out or running project code. It verifies the manifest digest and exact three file checksums before using `gh release create --verify-tag --generate-notes` with the four assets.
 4. Check the release, tag revision, asset names and downloaded checksums. On failure inspect the workflow log and any existing release before retrying. Don't retarget a published tag. The workflow describes intended remote behavior; local Docker tests do not verify GitHub publication.
+
+Dependabot checks action commits and Docker images weekly. Review changes to the full action SHAs and image digests. Keep the Rust tag in `packaging/Dockerfile` aligned with `mise.toml` and update its digest together with the tag.
 
 ## Verification
 

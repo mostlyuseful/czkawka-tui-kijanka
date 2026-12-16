@@ -1,5 +1,4 @@
-ARG RUST_IMAGE=rust:1.98.1-slim-trixie
-FROM ${RUST_IMAGE} AS rust
+FROM rust:1.98.1-slim-trixie@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7 AS rust
 WORKDIR /build
 COPY Cargo.toml Cargo.lock LICENSE mise.toml ./
 COPY src src
@@ -17,7 +16,7 @@ RUN --network=none \
     dpkg -i /out/*.deb && test "$(kijanka --version)" = "kijanka $VERSION" && \
     kijanka --help >/dev/null && dpkg -r kijanka
 
-FROM archlinux:base-devel AS arch
+FROM archlinux:base-devel@sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a AS arch
 COPY --from=rust /usr/local/rustup /usr/local/rustup
 COPY --from=rust /usr/local/cargo/bin /usr/local/cargo/bin
 ENV PATH="/usr/local/cargo/bin:${PATH}" RUSTUP_HOME=/usr/local/rustup CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=4
