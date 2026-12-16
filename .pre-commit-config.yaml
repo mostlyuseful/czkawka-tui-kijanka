@@ -6,6 +6,12 @@ repos:
         language: system
         entry: mise exec -- gitleaks git --staged --redact
         pass_filenames: false
+      - id: rustsec
+        name: Refresh RustSec and audit locked dependencies
+        language: system
+        entry: mise run audit
+        files: '^Cargo\.(toml|lock)$'
+        pass_filenames: false
       - id: rust
         name: Rust formatting and Clippy (including complexity lints)
         language: system

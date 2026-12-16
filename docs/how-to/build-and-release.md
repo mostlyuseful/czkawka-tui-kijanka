@@ -2,7 +2,9 @@
 
 ## Build locally
 
-Run `mise run package` from the checkout, or `bash scripts/package.sh` without mise. Use a local Docker Engine with Buildx and an amd64 builder. Allow several GiB for image layers, vendored crates and two release builds. The first build downloads official Rust/Debian and Arch images and the dependencies in `Cargo.lock`. Compilation then runs without network access.
+Run `mise run package` from the checkout, or `bash scripts/package.sh` without mise. Install Cargo Audit with `cargo install cargo-audit --version 0.22.0 --locked`. Each build runs `cargo audit` before Docker, even if the dependency hook didn't run. A failed advisory refresh or vulnerability finding stops the build. Run `mise run audit` to diagnose; resolve advisories in the locked dependency graph before retrying.
+
+Use a local Docker Engine with Buildx and an amd64 builder. Allow several GiB for image layers, vendored crates and two release builds. The first build downloads official Rust/Debian and Arch images and the dependencies in `Cargo.lock`. Compilation then runs without network access.
 
 The script uses [PKGBUILD](../../packaging/arch/PKGBUILD) with non-root `makepkg` and [dpkg-deb](../../packaging/debian/build.sh) on Debian 13. It installs, smoke-tests and removes each package inside its build container, not on the host. Find both packages, a source archive and `SHA256SUMS` in `dist/`. Repeat builds replace outputs of the same version. Verify all three with `(cd dist && sha256sum --check SHA256SUMS)`. Run `bash tests/packages.sh` for additional metadata and tag checks (requires `bsdtar` and `dpkg-deb`).
 

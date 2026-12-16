@@ -11,6 +11,8 @@ if (( $# > 1 )) || { (( $# == 1 )) && [[ $1 != "v$version" ]]; }; then
     echo "Expected release tag v$version from Cargo.toml" >&2
     exit 1
 fi
+# A failed or unavailable RustSec check must stop both local and CI releases.
+cargo audit
 mkdir -p dist
 stage=$(mktemp -d dist/.build.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT

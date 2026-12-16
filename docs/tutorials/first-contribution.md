@@ -32,6 +32,6 @@ mise exec -- cargo test --locked --lib sampling::tests::disjoint_strata_and_smal
 
 Look for **1 passed** (not zero tests). At 21 bytes the test expects one complete range. At 22 it checks seven disjoint blocks. You now have a small check to rerun after editing that logic.
 
-For ongoing development, `mise run setup` fetches locked dependencies and installs local **prek Git hooks**, changing what runs on commit. It's optional for this exercise. Read [how detection works](../explanation/duplicate-detection.md) or [run the wider checks](../how-to/build-and-release.md#verification).
+For ongoing development, `mise run setup` fetches locked dependencies and installs local **prek Git hooks**, changing what runs on commit. It's optional for this exercise. Before changing dependencies, install Cargo Audit (`cargo install cargo-audit --version 0.22.0 --locked`). Commits touching `Cargo.toml` or `Cargo.lock` run `mise run audit`, which needs network access to refresh RustSec before checking the lockfile. Read [how detection works](../explanation/duplicate-detection.md) or [run the wider checks](../how-to/build-and-release.md#verification).
 
 [Home](../../README.md)
