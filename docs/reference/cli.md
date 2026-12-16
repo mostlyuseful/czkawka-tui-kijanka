@@ -63,7 +63,7 @@ Normally, quitting saves the working setup as the last setup, not marks or resul
 
 ## Sampling and strict verification
 
-`--tool sampled` uses the saved sampling parameters. To override either parameter, use **`--sampled` instead**, even if the saved tool is already `sampled`. An omitted parameter keeps its saved value. Don't rely on a launch error: in 0.1.0, `--tool sampled --sample-blocks 1` can start but ignore the override (observed: 16 on a fresh setup). Both parameter overrides are applied only in the `--sampled` branch.
+`--tool sampled` uses the saved sampling parameters. To override either parameter, use **`--sampled` instead**, even if the saved tool is already `sampled`. An omitted parameter keeps its saved value. Kijanka rejects either override without `--sampled`. For example, use `kijanka --sampled --sample-blocks 1`, not `kijanka --tool sampled --sample-blocks 1`.
 
 ```sh
 kijanka --sampled --sample-blocks 16 --sample-bytes 1M /mnt/video

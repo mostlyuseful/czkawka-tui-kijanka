@@ -37,10 +37,10 @@ pub struct Cli {
     /// Probabilistic BLAKE3 instead of full hashing (session override)
     #[arg(long, conflicts_with = "strict")]
     pub sampled: bool,
-    /// Number of interior samples per file (1..=4096)
+    /// Number of interior samples per file (1..=4096); requires --sampled
     #[arg(long, requires = "sampled")]
     pub sample_blocks: Option<u32>,
-    /// Bytes per block (1 B to 64 MiB). Binary units: 512K, 1.5M, 2MiB
+    /// Bytes per block (1 B to 64 MiB); requires --sampled. Binary units: 512K, 1.5M, 2MiB
     #[arg(long, requires = "sampled", value_parser = parse_sample_bytes)]
     pub sample_bytes: Option<u32>,
     /// Always rehash every retained file for each operation
@@ -341,6 +341,11 @@ impl Config {
         Self::open(args, root.join("kijanka/config.toml"))
     }
     pub(crate) fn open(args: &Cli, path: PathBuf) -> Result<Self> {
+        // Clap waives `requires` when --tool or --strict conflicts with --sampled.
+        ensure!(
+            args.sampled || (args.sample_blocks.is_none() && args.sample_bytes.is_none()),
+            "--sample-blocks and --sample-bytes require --sampled; use --sampled instead of --tool or --strict"
+        );
         let read = || -> Result<(Settings, Option<String>)> {
             let raw = match fs::read_to_string(&path) {
                 Ok(s) => s,
@@ -541,6 +546,43 @@ mod tests {
         assert!(open(&["kijanka", "--tool", "missing"]).is_err());
         fs::write(&path, "[last]\nsampled=true\ntool='hash'\n")?;
         assert!(open(&["kijanka"])?.warning.unwrap().contains("only one"));
+        Ok(())
+    }
+
+    #[test]
+    fn sampling_overrides_require_the_explicit_flag() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let open = |args: &[&str]| Config::open(&Cli::try_parse_from(args)?, path.clone());
+        for (flag, value) in [("--sample-blocks", "1"), ("--sample-bytes", "2M")] {
+            for prefix in [
+                &[][..],
+                &["--tool", "sampled"],
+                &["--tool", "hash"],
+                &["--strict"],
+            ] {
+                let args = [&["kijanka"][..], prefix, &[flag, value]].concat();
+                let error = open(&args).err().expect("ignored sampling override");
+                assert!(error.to_string().contains("--sampled"), "{args:?}: {error}");
+            }
+        }
+
+        fs::write(
+            &path,
+            "[profiles.saved]\ntool='sampled'\n[profiles.saved.sample]\nblocks=7\nblock_bytes=512\n",
+        )?;
+        let saved = |args: &[&str]| open(&[&["kijanka", "--profile", "saved"][..], args].concat());
+        assert!(saved(&["--sample-blocks", "1"]).is_err());
+        let sample = saved(&["--tool", "sampled"])?.current.sample;
+        assert_eq!((sample.blocks, sample.block_bytes), (7, 512));
+        let sample = saved(&["--sampled", "--sample-blocks", "1"])?
+            .current
+            .sample;
+        assert_eq!((sample.blocks, sample.block_bytes), (1, 512));
+        let sample = saved(&["--sampled", "--sample-bytes", "2M"])?
+            .current
+            .sample;
+        assert_eq!((sample.blocks, sample.block_bytes), (7, 2 << 20));
         Ok(())
     }
 
