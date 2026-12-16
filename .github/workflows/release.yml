@@ -1,0 +1,32 @@
+name: Release packages
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v3
+        with:
+          install: false
+      - name: Build and verify both packages
+        run: mise run package -- "$GITHUB_REF_NAME"
+      - name: Publish verified packages and source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "Kijanka $GITHUB_REF_NAME" \
+            ./*.pkg.tar.zst ./*.deb ./*-source.tar.gz SHA256SUMS

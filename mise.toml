@@ -35,3 +35,7 @@ run = ["cargo fmt --check", "cargo clippy --locked --all-targets -- -D warnings"
 [tasks.check]
 description = "Run static checks and tests"
 depends = ["lint", "test"]
+
+[tasks.package]
+description = "Build and smoke-test Arch and Debian release packages with Docker"
+run = "bash scripts/package.sh"

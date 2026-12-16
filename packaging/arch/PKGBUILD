@@ -1,0 +1,32 @@
+# Standalone checkout: from the root, run:
+# mkdir -p .cargo && cargo vendor --locked --versioned-dirs vendor > .cargo/config.toml
+# bash packaging/notices.sh > THIRD-PARTY.txt
+# The release source archive already contains these files.
+# In packaging/arch run makepkg as an ordinary user.
+pkgname=kijanka
+pkgver=$(awk -F '"' '/^version = "/ {print $2; exit}' "$startdir/../../Cargo.toml")
+pkgrel=1
+pkgdesc='SSH-friendly terminal frontend for Czkawka'
+arch=('x86_64')
+license=('MIT')
+depends=('glibc' 'gcc-libs')
+makedepends=('cargo')
+optdepends=('ffmpeg: visual video comparison, video inspection, previews and optimization')
+options=('!debug' '!lto')
+
+build() {
+    cd "$startdir/../.."
+    cargo build --locked --release --bin kijanka --target-dir "$srcdir/target"
+}
+
+check() {
+    [[ $("$srcdir/target/release/kijanka" --version) == "kijanka $pkgver" ]]
+}
+
+package() {
+    cd "$startdir/../.."
+    install -Dm755 "$srcdir/target/release/kijanka" "$pkgdir/usr/bin/kijanka"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/kijanka/LICENSE"
+    install -Dm644 THIRD-PARTY.txt "$pkgdir/usr/share/licenses/kijanka/THIRD-PARTY.txt"
+    bash packaging/install-docs.sh "$pkgdir"
+}
