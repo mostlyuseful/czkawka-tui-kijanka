@@ -45,6 +45,7 @@ impl Scan<'_> {
                 }
             }
             Evidence::Optimize(s) => {
+                crate::video_policy::require_shims()?;
                 ensure!(
                     czkawka_core::common::ffmpeg_utils::check_if_ffprobe_ffmpeg_exists(),
                     "Install ffmpeg and ffprobe on the host for video optimization"

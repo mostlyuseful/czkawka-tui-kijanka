@@ -15,10 +15,6 @@ use std::{
 };
 
 const BUDGET: Duration = Duration::from_secs(8);
-// Exclude playlists, image sequences and other indirect demuxers as well as
-// denying all network protocols. Use the complete FFmpeg demuxer alias lists.
-const FORMATS: &str =
-    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,mpeg,mpegts,flv,ogg,mxf,rm,dv,yuv4mpegpipe";
 const UNSUPPORTED: &str = "Unsupported video/codec or corrupt file";
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -31,17 +27,13 @@ struct Decoder<'a> {
 
 impl Decoder<'_> {
     fn run(&self, cmd: &mut Command, frame: Option<(f64, &str)>, limit: usize) -> Result<Vec<u8>> {
-        let probe = cmd.get_program() == "ffprobe";
+        let probe = frame.is_none();
         let fd = fcntl_dupfd_cloexec(self.file, 3).map_err(|_| "Cannot pin video")?;
-        cmd.env_remove("FFREPORT").args([
+        cmd.args([
             "-v",
             "error",
             "-max_alloc",
             "134217728",
-            "-protocol_whitelist",
-            "file",
-            "-format_whitelist",
-            FORMATS,
             "-probesize",
             "4194304",
             "-analyzeduration",
@@ -140,7 +132,7 @@ pub(super) fn sheet(
         deadline: Instant::now() + BUDGET,
         cancelled,
     };
-    let mut probe = Command::new("ffprobe");
+    let mut probe = crate::video_policy::command("ffprobe");
     probe.args([
         "-select_streams",
         "V:0",
@@ -193,7 +185,7 @@ pub(super) fn sheet(
             (f64::from(i) + 0.5) / f64::from(tiles)
         };
         let seek = (duration * fraction).min((duration - frame_time - 0.001).max(0.));
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = crate::video_policy::command("ffmpeg");
         cmd.args(["-nostdin", "-filter_threads", "1"]);
         // Output options must follow the input. Raw RGB keeps the byte cap
         // exact and avoids another untrusted image decoder in the UI process.

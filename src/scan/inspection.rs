@@ -80,6 +80,9 @@ pub fn check_worker() -> Result<()> {
     let flags = args.next().context("missing checks")?;
     let flags = CheckedTypes::from_bits(flags.to_str().context("bad checks")?.parse()?)
         .context("unknown checks")?;
+    if flags.intersects(CheckedTypes::VIDEO_FFPROBE | CheckedTypes::VIDEO_FFMPEG) {
+        crate::video_policy::require_shims()?;
+    }
     let paths = args.map(PathBuf::from).collect::<Vec<_>>();
     ensure!(!paths.is_empty() && paths.len() <= 16, "bad check batch");
     for p in &paths {
@@ -178,6 +181,7 @@ impl Scan<'_> {
         let (flags, extensions) = checks(settings);
         ensure!(!flags.is_empty(), "Choose at least one format check");
         if settings.video_probe || settings.video_decode {
+            crate::video_policy::require_shims()?;
             ensure!(
                 czkawka_core::common::ffmpeg_utils::check_if_ffprobe_ffmpeg_exists(),
                 "Video checks require ffmpeg and ffprobe on this host"
@@ -235,6 +239,7 @@ impl Scan<'_> {
                 files.len()
             ));
             let mut cmd = Command::new("/proc/self/exe");
+            crate::video_policy::worker(&mut cmd);
             cmd.arg("--internal-check-inputs")
                 .arg(flags.bits().to_string())
                 .args(batch.iter().map(|(p, _)| p))

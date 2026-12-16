@@ -167,6 +167,7 @@ impl Scan<'_> {
             }
             Evidence::Videos(s) => {
                 if !s.audio {
+                    crate::video_policy::require_shims()?;
                     ensure!(
                         czkawka_core::common::ffmpeg_utils::check_if_ffprobe_ffmpeg_exists(),
                         "Visual comparison requires ffmpeg and ffprobe on this host"

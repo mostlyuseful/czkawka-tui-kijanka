@@ -74,6 +74,12 @@ Use `--sampled` **instead of** `--tool sampled` to override `--sample-blocks` (1
 
 For either correction mode, **Apply suggested names** (`:rename`) changes the name, not file contents. Review exact source and destination names. Existing or reserved destinations are skipped; late collisions cannot overwrite. See [Review filesystem findings](../how-to/review-filesystem-findings.md).
 
+## Video input limits
+
+Video scans (including broken-file checks), previews, optimization and verification allow only FFmpeg's `file` input protocol and a fixed list of video demuxers. Common containers such as MP4/MOV, Matroska/WebM, AVI and MPEG-TS are supported. Playlists, concat scripts and image sequences are refused even with a video extension. Unsupported inputs can be omitted or reported as broken; that is not evidence of corruption.
+
+Use trusted host binaries in absolute `PATH` directories. Kijanka needs Linux `/proc` and a private temporary directory under `/tmp` to route Core's decoder calls through the same restrictions. There is no unrestricted retry. These options constrain FFmpeg inputs, not the decoder process itself: they are not an OS sandbox or protection against decoder vulnerabilities.
+
 ## Media comparison
 
 **These groups can contain unique files.** All three modes require a survivor and **Y → U**, including for transfers. Before each action Kijanka checks the selected file and all retained members against scanned identities and metadata. Strict verification reads each file in full but does **not** require equal hashes. Core provides no pairwise video or music score.

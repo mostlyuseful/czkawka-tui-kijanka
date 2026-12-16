@@ -227,18 +227,11 @@ struct Stream {
 }
 
 fn local_command(tool: &str, stage: &File) -> Command {
-    let mut cmd = Command::new(tool);
+    let mut cmd = crate::video_policy::command(tool);
     // chdir happens before exec closes the inherited directory descriptor.
     // The encoder sees only fixed relative names inside our pinned stage.
     cmd.current_dir(fdpath(stage));
-    cmd.env_remove("FFREPORT").args([
-        "-v",
-        "error",
-        "-protocol_whitelist",
-        "file",
-        "-format_whitelist",
-        "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,ogg,asf",
-    ]);
+    cmd.args(["-v", "error"]);
     cmd
 }
 

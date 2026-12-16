@@ -21,10 +21,13 @@ use std::{
 };
 
 fn run() -> Result<()> {
+    kijanka::video_policy::dispatch_helper()?;
     if std::env::args_os()
         .nth(1)
         .is_some_and(|s| s == "--internal-check-inputs")
     {
+        // SAFETY: startup, before threads or signal handlers.
+        let _video = unsafe { kijanka::video_policy::install()? };
         return kijanka::scan::check_worker();
     }
     let args = Cli::parse();
@@ -33,6 +36,9 @@ fn run() -> Result<()> {
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "Interactive terminal required; use ssh -t for a remote command"
     );
+    // SAFETY: argument/config parsing is synchronous. Install before
+    // registering signal handlers, probing the terminal or spawning workers.
+    let _video = unsafe { kijanka::video_policy::install()? };
     let interrupted = Arc::new(AtomicBool::new(false));
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     for signal in [SIGTERM, SIGHUP, SIGINT] {
