@@ -2,6 +2,7 @@ FROM rust:1.98.1-slim-trixie@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519
 WORKDIR /build
 COPY Cargo.toml Cargo.lock LICENSE mise.toml ./
 COPY src src
+COPY patches patches
 COPY packaging/notices.sh packaging/
 RUN mkdir .cargo && cargo vendor --locked --versioned-dirs vendor > .cargo/config.toml && \
     bash packaging/notices.sh > THIRD-PARTY.txt

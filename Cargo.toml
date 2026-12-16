@@ -28,6 +28,10 @@ tiff = "0.11"
 toml = "1"
 urlencoding = "2"
 
+[patch.crates-io]
+czkawka_core = { path = "patches/czkawka_core-12.0.2" }
+little_exif = { path = "patches/little_exif-0.6.23" }
+
 [profile.dev]
 debug = 0
 

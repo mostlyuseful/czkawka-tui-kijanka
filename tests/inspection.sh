@@ -22,8 +22,23 @@ send Escape
 expect 'Batch ended'
 [[ ! -e $base/data/broken.json && -f $base/data/valid.json && -f $base/ref/protected.json ]]
 end_session
-chmod 600 "$base/data/unreadable.json"
 echo 'Inspected malformed, valid, protected and inaccessible markup'
+
+# Exercise both patched archive readers with valid and truncated inputs.
+(
+    cd "$base/data"
+    zip -q good.zip valid.json
+    zstd -q valid.json -o good.zst
+    head -c 4 good.zip > truncated.zip
+    head -c 4 good.zst > truncated.zst
+)
+begin broken-files
+expect 'Scan complete · 2 items'
+expect 'truncated.zip'
+expect 'truncated.zst'
+end_session
+chmod 600 "$base/data/unreadable.json"
+echo 'ZIP and Zstandard: accepted valid archives and identified both truncated inputs'
 
 printf 'data' > "$base/data/test.TXT"
 printf 'ref' > "$base/ref/protected.TXT"

@@ -50,6 +50,14 @@ for dir in src docs tests; do
         LC_ALL=C sort -z > "$work/expected"
     cmp "$work/expected" "$work/actual"
 done
+diff -qr patches "$src/patches"
+for notices in "$src/THIRD-PARTY.txt" \
+    "$work/arch/usr/share/licenses/kijanka/THIRD-PARTY.txt" \
+    "$work/deb/usr/share/doc/kijanka/copyright"; do
+    for license in patches/*/LICENSE*; do
+        grep -Fxq -- "--- $license ---" "$notices"
+    done
+done
 test -s "$src/THIRD-PARTY.txt"
 test -s "$src/.cargo/config.toml"
 echo 'Verified metadata, checksums, installed documents and source build inputs'

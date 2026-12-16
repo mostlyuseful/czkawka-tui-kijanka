@@ -21,7 +21,7 @@ The package checks include installed documentation and source inputs. If a build
 
 ## Rebuild or relink
 
-Kijanka is [MIT licensed](../../LICENSE). Dependencies retain their own licenses. The packages include third-party notices, including LGPL-2.1 rawler and MPL-2.0 Symphonia. The matching `kijanka-VERSION-source.tar.gz` release asset includes the Rust sources, vendored dependencies and Cargo configuration. Extract it and run `cargo build --frozen --release` in its top-level directory with the Rust version in `mise.toml` and a C toolchain. To relink with a modified library, copy its directory outside `vendor/`, use a Cargo path override and rebuild offline.
+Kijanka is [MIT licensed](../../LICENSE). Dependencies retain their own licenses. The packages include third-party notices, including LGPL-2.1 rawler and MPL-2.0 Symphonia. The matching `kijanka-VERSION-source.tar.gz` release asset includes the Rust sources, vendored dependencies and Cargo configuration. Keep `patches/` alongside `vendor/`: it contains the pinned Core and little_exif libraries with three dependency requirements updated for RustSec. Their source checksums and changes are recorded in `patches/README.md`. Extract it and run `cargo build --frozen --release` in its top-level directory with the Rust version in `mise.toml` and a C toolchain. To relink with a modified library, copy its directory outside `vendor/`, use a Cargo path override and rebuild offline.
 
 For standalone Arch packaging use an ordinary user with the Arch build tools and Cargo. From a release source directory skip straight to the last line. From a **fresh** checkout, first prepare the dependencies and notices. The redirects create or overwrite local files; don't run over existing Cargo settings or vendored sources.
 
@@ -54,7 +54,7 @@ bash tests/filesystem.sh      # all five filesystem tools at 80×24
 bash tests/duplicate-modes.sh # unverified name/size matches and guarded cleanup
 bash tests/reference-links.sh # full and sampled reference-link confirmations
 bash tests/profile-writes.sh  # responsiveness, save failure and exit during a write
-bash tests/inspection.sh      # FFmpeg
+bash tests/inspection.sh      # FFmpeg, zip and zstd
 bash tests/media.sh           # ffmpeg and ffprobe
 bash tests/modify.sh          # ffmpeg, ffprobe and ExifTool
 bash tests/exif-jxl.sh        # ImageMagick (magick), cjxl, djxl, jxlinfo and ExifTool

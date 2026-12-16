@@ -32,7 +32,7 @@ git archive --format=tar "$revision" -- \
     Cargo.toml Cargo.lock README.md LICENSE mise.toml .pre-commit-config.yaml \
     .github/workflows/release.yml scripts/package.sh \
     packaging/{Dockerfile,notices.sh,install-docs.sh,arch/PKGBUILD,debian/build.sh} \
-    'src/*.rs' 'docs/*.md' docs/kijanka.{png,svg} 'tests/*.rs' 'tests/*.sh' |
+    patches 'src/*.rs' 'docs/*.md' docs/kijanka.{png,svg} 'tests/*.rs' 'tests/*.sh' |
     docker buildx build --builder default --platform linux/amd64 --progress plain \
         --build-arg "VERSION=$version" \
         --file packaging/Dockerfile --output "type=local,dest=$stage" -
