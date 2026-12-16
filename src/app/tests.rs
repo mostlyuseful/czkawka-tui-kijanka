@@ -150,6 +150,41 @@ fn invalid_units_and_out_of_range_edits_keep_original_settings() {
 }
 
 #[test]
+fn modification_settings_and_template_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = setup(dir.path());
+    let open = |app: &mut App, label: &str| {
+        let pos = app
+            .items()
+            .iter()
+            .position(|v| v.starts_with(label))
+            .unwrap();
+        app.panels.last_mut().unwrap().pos = pos;
+        send(app, Key::Enter);
+    };
+    a.switch_tool(Tool::ExifRemoval).unwrap();
+    open(&mut a, "Keep EXIF tags");
+    press(&mut a, "Make, Orientation\n");
+    open(&mut a, "Replace original");
+    assert!(a.config.current.exif.replace);
+    a.switch_tool(Tool::VideoOptimizer).unwrap();
+    assert!(!a.config.current.optimize.replace);
+    open(&mut a, "FFmpeg template");
+    assert!(a.editor.as_ref().unwrap().value.contains("-i {PATH}"));
+    press(&mut a, " -preset fast\n");
+    assert!(a.editor.is_none(), "{}", a.note);
+    open(&mut a, "Mode");
+    open(&mut a, "Crop: automatic codec");
+    assert!(!a.items().iter().any(|v| v.starts_with("Output codec")));
+    a.config.persist().unwrap();
+    let p = &setup(dir.path()).config.current;
+    assert_eq!(p.ignored_tags, ["Make", "Orientation"]);
+    assert!(p.exif.replace && p.optimize.crop_auto && !p.optimize.replace);
+    assert_eq!(p.optimize.mode, 1);
+    assert_ne!(p.optimize.preset, 0);
+}
+
+#[test]
 fn every_tool_setting_has_help_and_safe_bounds() {
     let dir = tempfile::tempdir().unwrap();
     let mut a = setup(dir.path());

@@ -182,6 +182,7 @@ impl Settings {
             p.image.validate()?;
             p.video.validate()?;
             p.music.validate()?;
+            p.optimize.validate()?;
             p.filesystem
                 .validate()
                 .with_context(|| format!("{name}.filesystem"))?;

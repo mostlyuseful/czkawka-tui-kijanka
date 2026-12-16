@@ -30,6 +30,8 @@ pub enum Tool {
     SimilarImages,
     SimilarVideos,
     SameMusic,
+    ExifRemoval,
+    VideoOptimizer,
 }
 
 impl Tool {
@@ -58,6 +60,8 @@ impl Tool {
             Self::SimilarImages => "Similar images",
             Self::SimilarVideos => "Similar videos",
             Self::SameMusic => "Same music",
+            Self::ExifRemoval => "EXIF removal",
+            Self::VideoOptimizer => "Video optimizer",
         }
     }
 
@@ -91,6 +95,8 @@ impl Tool {
             Self::BrokenFiles | Self::SimilarImages | Self::SimilarVideos | Self::SameMusic => {
                 &[Trash, Transfer, Delete]
             }
+            Self::ExifRemoval => &[CleanExif, Trash, Transfer, Delete],
+            Self::VideoOptimizer => &[Optimize, Trash, Transfer, Delete],
             Self::BadNames | Self::BadExtensions => &[Rename, Trash, Transfer, Delete],
         }
     }
@@ -104,6 +110,8 @@ pub enum Operation {
     Symlink,
     Delete,
     Rename,
+    CleanExif,
+    Optimize,
 }
 
 impl Operation {
@@ -115,6 +123,8 @@ impl Operation {
             Self::Symlink => "Replace with symlinks",
             Self::Delete => "PERMANENT DELETE",
             Self::Rename => "Apply suggested names",
+            Self::CleanExif => "Remove reviewed EXIF tags",
+            Self::Optimize => "Optimize selected videos",
         }
     }
 }
@@ -189,6 +199,10 @@ pub struct Profile {
     pub image: ImageOptions,
     pub video: VideoOptions,
     pub music: MusicOptions,
+    pub ignored_tags: Vec<String>,
+    pub excluded_codecs: Vec<String>,
+    pub optimize: OptimizeOptions,
+    pub exif: ExifOptions,
     pub case_sensitive_names: bool,
     pub match_size_with_name: bool,
     pub sample: Sampling,
@@ -220,6 +234,10 @@ impl Default for Profile {
             image: ImageOptions::default(),
             video: VideoOptions::default(),
             music: MusicOptions::default(),
+            ignored_tags: vec![],
+            excluded_codecs: ["hevc", "h265", "av1", "vp9"].map(String::from).into(),
+            optimize: OptimizeOptions::default(),
+            exif: ExifOptions::default(),
             case_sensitive_names: false,
             match_size_with_name: false,
             sample: Sampling::default(),
@@ -236,6 +254,95 @@ impl Default for Profile {
         }
     }
 }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct OptimizeOptions {
+    pub mode: usize,
+    pub crop_auto: bool,
+    pub preset: usize,
+    pub codec: usize,
+    pub encoder: usize,
+    pub quality: u32,
+    pub smaller: bool,
+    pub resize: bool,
+    pub width: u32,
+    pub height: u32,
+    pub denoise: bool,
+    pub strength: u32,
+    pub threshold: u32,
+    pub coverage: u32,
+    pub samples: u32,
+    pub minimum: u32,
+    pub replace: bool,
+}
+impl Default for OptimizeOptions {
+    fn default() -> Self {
+        Self {
+            mode: 0,
+            crop_auto: false,
+            preset: 0,
+            codec: 0,
+            encoder: 0,
+            quality: 23,
+            smaller: true,
+            resize: false,
+            width: 1920,
+            height: 1080,
+            denoise: false,
+            strength: 4,
+            threshold: 20,
+            coverage: 90,
+            samples: 60,
+            minimum: 20,
+            replace: false,
+        }
+    }
+}
+impl OptimizeOptions {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.mode < 3, "Invalid Mode");
+        ensure!(self.codec < 4, "Invalid Output codec");
+        ensure!(self.encoder < 6, "Invalid Encoder");
+        ensure!(self.preset < Self::PRESETS.len(), "Invalid video preset");
+        ensure!((0..=63).contains(&self.quality), "Quality must be 0..=63");
+        ensure!(
+            (2..=16384).contains(&self.width),
+            "Max width must be 2..=16384"
+        );
+        ensure!(
+            (2..=16384).contains(&self.height),
+            "Max height must be 2..=16384"
+        );
+        ensure!(
+            (1..=10).contains(&self.strength),
+            "Denoise strength must be 1..=10"
+        );
+        ensure!(
+            (0..=128).contains(&self.threshold),
+            "Crop threshold must be 0..=128"
+        );
+        ensure!(
+            (50..=100).contains(&self.coverage),
+            "Border coverage % must be 50..=100"
+        );
+        ensure!(
+            (5..=1000).contains(&self.samples),
+            "Crop samples must be 5..=1000"
+        );
+        ensure!(
+            (1..=1000).contains(&self.minimum),
+            "Minimum crop (px) must be 1..=1000"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExifOptions {
+    pub replace: bool,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ImageOptions {
@@ -578,6 +685,8 @@ pub enum Evidence {
     Images(ImageOptions),
     Videos(VideoOptions),
     Music(MusicOptions),
+    Exif(ExifOptions),
+    Optimize(OptimizeOptions),
 }
 
 impl Default for Evidence {
@@ -613,11 +722,23 @@ impl Profile {
             Tool::SimilarImages => Evidence::Images(self.image),
             Tool::SimilarVideos => Evidence::Videos(self.video),
             Tool::SameMusic => Evidence::Music(self.music),
+            Tool::ExifRemoval => Evidence::Exif(self.exif),
+            Tool::VideoOptimizer => Evidence::Optimize(self.optimize),
         }
     }
 }
 
 impl Evidence {
+    /// Some only for media transforms. Keep the publication policy in
+    /// the frozen evidence, including when a later setup changes.
+    pub fn replacement(self) -> Option<bool> {
+        match self {
+            Self::Exif(s) => Some(s.replace),
+            Self::Optimize(s) => Some(s.replace),
+            _ => None,
+        }
+    }
+
     pub fn tool(self) -> Tool {
         match self {
             Self::Hash(_) => Tool::Hash,
@@ -635,6 +756,8 @@ impl Evidence {
             Self::Images(_) => Tool::SimilarImages,
             Self::Videos(_) => Tool::SimilarVideos,
             Self::Music(_) => Tool::SameMusic,
+            Self::Exif(_) => Tool::ExifRemoval,
+            Self::Optimize(_) => Tool::VideoOptimizer,
         }
     }
 
@@ -677,6 +800,15 @@ pub enum Finding {
     EmptyTree(Vec<(PathBuf, Stamp)>),
     InvalidLink(PathBuf),
     Rename(PathBuf),
+    Exif {
+        tags: Vec<(u16, String)>,
+        replace: bool,
+    },
+    Video {
+        options: OptimizeOptions,
+        crop: Option<(u32, u32, u32, u32)>,
+        dimensions: (u32, u32),
+    },
 }
 
 #[derive(Debug, Clone, Default)]

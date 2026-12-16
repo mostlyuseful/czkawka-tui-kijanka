@@ -186,6 +186,26 @@ const OPTIONS: &[&str] = &[
     "Filter by title",
     "Min segment × 100",
     "Max score × 100",
+    "Mode",
+    "Output codec",
+    "Encoder",
+    "Quality",
+    "Require smaller",
+    "Limit dimensions",
+    "Max width",
+    "Max height",
+    "Denoise HQDN3D",
+    "Denoise strength",
+    "Crop threshold",
+    "Border coverage %",
+    "Crop samples",
+    "Minimum crop (px)",
+    "Replace original",
+    "Replace original",
+    "Keep EXIF tags",
+    "Excluded codecs",
+    "Crop: automatic codec",
+    "FFmpeg template",
 ];
 const CRITERIA: [&str; 5] = [
     "Full path  *backup*",
@@ -221,6 +241,12 @@ const OPERATIONS: &[(Operation, &str, &str)] = &[
     (Operation::Symlink, "symlink", "Replace with symlinks"),
     (Operation::Delete, "delete", "PERMANENT DELETE"),
     (Operation::Rename, "rename", "Apply suggested names"),
+    (
+        Operation::CleanExif,
+        "clean-exif",
+        "Remove reviewed EXIF tags",
+    ),
+    (Operation::Optimize, "optimize", "Optimize videos"),
 ];
 const PRESETS: [(&str, Rule); 10] = [
     ("Keep longest path", Rule::Longest),
@@ -1093,6 +1119,17 @@ impl App {
             Tool::SameMusic => &[
                 0, 1, 2, 3, 5, 6, 7, 8, 9, 13, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 19,
             ],
+            Tool::ExifRemoval => &[0, 1, 2, 3, 5, 6, 7, 94, 93, 18, 19],
+            Tool::VideoOptimizer if self.config.current.optimize.mode == 0 => &[
+                0, 1, 2, 3, 5, 6, 7, 78, 95, 79, 80, 81, 97, 82, 83, 84, 85, 86, 87, 92, 18, 19,
+            ],
+            Tool::VideoOptimizer if self.config.current.optimize.crop_auto => &[
+                0, 1, 2, 3, 5, 6, 7, 78, 88, 89, 90, 91, 96, 82, 83, 84, 85, 86, 87, 92, 18, 19,
+            ],
+            Tool::VideoOptimizer => &[
+                0, 1, 2, 3, 5, 6, 7, 78, 88, 89, 90, 91, 96, 79, 80, 81, 82, 83, 84, 85, 86, 87,
+                92, 18, 19,
+            ],
             Tool::BadNames => &[0, 1, 2, 3, 5, 6, 7, 36, 37, 38, 39, 40, 41, 42, 18, 19],
         }
     }
@@ -1193,6 +1230,32 @@ impl App {
                     check(p.music.similar_titles).into(),
                     p.music.segment.to_string(),
                     p.music.difference.to_string(),
+                    ["Transcode", "Black bars", "Static content"][p.optimize.mode].into(),
+                    ["H264", "H265", "AV1", "VP9"][p.optimize.codec].into(),
+                    ["Software", "NVENC", "VAAPI", "QSV", "VideoToolbox", "AMF"]
+                        [p.optimize.encoder]
+                        .into(),
+                    p.optimize.quality.to_string(),
+                    check(p.optimize.smaller).into(),
+                    check(p.optimize.resize).into(),
+                    p.optimize.width.to_string(),
+                    p.optimize.height.to_string(),
+                    check(p.optimize.denoise).into(),
+                    p.optimize.strength.to_string(),
+                    p.optimize.threshold.to_string(),
+                    p.optimize.coverage.to_string(),
+                    p.optimize.samples.to_string(),
+                    p.optimize.minimum.to_string(),
+                    check(p.optimize.replace).into(),
+                    check(p.exif.replace).into(),
+                    clean(&p.ignored_tags.join(",")),
+                    clean(&p.excluded_codecs.join(",")),
+                    check(p.optimize.crop_auto).into(),
+                    if p.optimize.encoder == 0 {
+                        p.optimize.template()
+                    } else {
+                        "Software only".into()
+                    },
                 ];
                 lines.extend(self.options().iter().map(|&i| match i {
                     9 if p.tool.media() => format!("{:<25} {}", "Core media cache", vals[i]),

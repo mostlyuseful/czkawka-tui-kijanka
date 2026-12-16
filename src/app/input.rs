@@ -315,6 +315,36 @@ impl App {
                             opts.validate()?;
                             p.music = opts;
                         }
+                        81 | 84 | 85 | 87..=91 => {
+                            let mut opts = p.optimize;
+                            let field = match i {
+                                81 => &mut opts.quality,
+                                84 => &mut opts.width,
+                                85 => &mut opts.height,
+                                87 => &mut opts.strength,
+                                88 => &mut opts.threshold,
+                                89 => &mut opts.coverage,
+                                90 => &mut opts.samples,
+                                _ => &mut opts.minimum,
+                            };
+                            *field = value.trim().parse().context("Expected a whole number")?;
+                            opts.validate()?;
+                            p.optimize = opts;
+                        }
+                        97 => p.optimize = p.optimize.parse_template(value)?,
+                        94 | 95 => {
+                            let list = value
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                                .collect();
+                            if i == 94 {
+                                p.ignored_tags = list;
+                            } else {
+                                p.excluded_codecs = list;
+                            }
+                        }
                         _ => bail!("Not an editable field"),
                     }
                 } else if i == 41 {
@@ -591,6 +621,59 @@ impl App {
             }
             76 => p.music.segment.to_string(),
             77 => p.music.difference.to_string(),
+            78 => {
+                p.optimize.mode = (p.optimize.mode + 1) % 3;
+                return Ok(());
+            }
+            79 => {
+                p.optimize.codec = (p.optimize.codec + 1) % 4;
+                return Ok(());
+            }
+            80 => {
+                p.optimize.encoder = (p.optimize.encoder + 1) % 6;
+                return Ok(());
+            }
+            81 => p.optimize.quality.to_string(),
+            82 => {
+                p.optimize.smaller = !p.optimize.smaller;
+                return Ok(());
+            }
+            83 => {
+                p.optimize.resize = !p.optimize.resize;
+                return Ok(());
+            }
+            84 => p.optimize.width.to_string(),
+            85 => p.optimize.height.to_string(),
+            86 => {
+                p.optimize.denoise = !p.optimize.denoise;
+                return Ok(());
+            }
+            87 => p.optimize.strength.to_string(),
+            88 => p.optimize.threshold.to_string(),
+            89 => p.optimize.coverage.to_string(),
+            90 => p.optimize.samples.to_string(),
+            91 => p.optimize.minimum.to_string(),
+            92 => {
+                p.optimize.replace = !p.optimize.replace;
+                return Ok(());
+            }
+            93 => {
+                p.exif.replace = !p.exif.replace;
+                return Ok(());
+            }
+            94 => p.ignored_tags.join(","),
+            95 => p.excluded_codecs.join(","),
+            96 => {
+                p.optimize.crop_auto = !p.optimize.crop_auto;
+                return Ok(());
+            }
+            97 => {
+                ensure!(
+                    p.optimize.encoder == 0,
+                    "Select Software to edit the FFmpeg template"
+                );
+                p.optimize.template()
+            }
             _ => bail!("Unknown option"),
         };
         self.edit(
@@ -893,6 +976,8 @@ impl App {
             Operation::Trash => self.plan(Action::Trash)?,
             Operation::Delete => self.plan(Action::Delete)?,
             Operation::Rename => self.plan(Action::Rename)?,
+            Operation::Optimize => self.plan(Action::Optimize)?,
+            Operation::CleanExif => self.plan(Action::CleanExif)?,
             Operation::Hardlink => self.plan(Action::Hardlink)?,
             Operation::Symlink => self.plan(Action::Symlink)?,
             Operation::Transfer => self.open(Page::Transfer),
@@ -1094,7 +1179,11 @@ impl App {
         Ok(())
     }
     pub fn key(&mut self, k: KeyEvent) {
-        self.note.clear();
+        // Keep the batch summary on returning to the workspace. Otherwise
+        // the user sees it only while the report obscures the surviving rows.
+        if !(k.code == Key::Esc && self.page() == Some(Page::Report)) {
+            self.note.clear();
+        }
         if let Err(e) = self.handle(k) {
             self.note = clean(&format!("{e:#}"));
         }

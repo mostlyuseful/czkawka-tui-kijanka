@@ -1,6 +1,8 @@
 //! Linux file operations. Plans own their evidence, not references into a mutable view.
 mod filesystem;
+mod modify;
 mod recycle;
+mod template;
 use crate::model::{
     Algorithm, Evidence, Finding, Member, Operation, Results, Sampling, Stamp, bytes, clean,
 };
@@ -29,6 +31,8 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub enum Action {
+    CleanExif,
+    Optimize,
     Rename,
     Trash,
     Delete,
@@ -47,6 +51,8 @@ impl Action {
         match self {
             Self::Trash => Operation::Trash,
             Self::Rename => Operation::Rename,
+            Self::CleanExif => Operation::CleanExif,
+            Self::Optimize => Operation::Optimize,
             Self::Delete => Operation::Delete,
             Self::Hardlink => Operation::Hardlink,
             Self::Symlink => Operation::Symlink,
@@ -321,6 +327,23 @@ fn target(
         }
     }
     match action {
+        Action::CleanExif | Action::Optimize => {
+            let (dest, replace) =
+                modify::destination(source, finding.context("missing modification details")?)?;
+            if replace {
+                mapping.insert_str(0, "REPLACE original: ");
+            } else {
+                mapping.push_str(&format!(" → {dest:?}"));
+            }
+            if !replace {
+                ensure!(available(&dest, reserved)?, "destination conflict");
+            }
+            ensure!(reserved.insert(dest.clone()), "destination reserved");
+            Ok(Some(Target {
+                path: dest,
+                anchor: source_dir,
+            }))
+        }
         Action::Rename => {
             let Some(Finding::Rename(dest)) = finding else {
                 bail!("no safe correction")
@@ -394,6 +417,12 @@ pub fn plan(
         "Unsupported operation for {}",
         tool.label()
     );
+    let transform = matches!(action, Action::CleanExif | Action::Optimize);
+    let publication = if transform {
+        results.evidence.replacement()
+    } else {
+        None
+    };
     let (algorithm, sampling) = match results.evidence {
         Evidence::Hash(algorithm) => (algorithm, None),
         Evidence::Sampled(sample) => {
@@ -413,6 +442,8 @@ pub fn plan(
         .collect::<Result<Vec<_>>>()?;
     let title = match &action {
         Action::Trash => "Trash (no immediate savings)",
+        Action::CleanExif => "Remove reviewed EXIF metadata · inspect all tags",
+        Action::Optimize => "Lossy video conversion · review output and verify before use",
         Action::Rename => "Rename in place · skip conflicts · no overwrite",
         Action::Delete => "PERMANENT DELETE — irreversible",
         Action::Hardlink => "Hardlink — shared inode, metadata and future writes",
@@ -466,7 +497,14 @@ pub fn plan(
             results.evidence.label(),
             marked.len()
         );
-        lines.push("Individual items · no duplicate or retained copy guaranteed".into());
+        lines.push(
+            match publication {
+                Some(true) => "REPLACE originals permanently · no backup · verify your own copies",
+                Some(false) => "New files beside originals · skip conflicts · no overwrite",
+                None => "Individual items · no duplicate or retained copy guaranteed",
+            }
+            .into(),
+        );
     }
     if let Some(sample) = sampling {
         lines.push(format!(
@@ -536,10 +574,26 @@ pub fn plan(
             ));
             all_copies |=
                 retained.is_empty() && !matches!(action, Action::Transfer { copy: true, .. });
-        } else {
+        } else if transform || results.evidence.replacement().is_none() {
             lines.push(group.key.clone());
         }
         let finding = results.findings.get(&selected[0].path).cloned();
+        match (&action, results.evidence) {
+            (Action::CleanExif, Evidence::Exif(s)) => ensure!(
+                matches!(&finding, Some(Finding::Exif { replace, .. }) if *replace == s.replace),
+                "EXIF policy changed; rescan"
+            ),
+            (Action::Optimize, Evidence::Optimize(s)) => {
+                s.validate()?;
+                ensure!(
+                    matches!(&finding, Some(Finding::Video { options, crop, .. })
+                        if *options == s && crop.is_some() == (s.mode != 0)),
+                    "video policy changed; rescan"
+                );
+                lines.push(modify::summary(s));
+            }
+            _ => {}
+        }
         if let Some(Finding::EmptyTree(tree)) = &finding {
             lines.extend(
                 tree.iter()
@@ -593,12 +647,16 @@ pub fn plan(
     lines.insert(
         1,
         format!(
-            "{} {}{} · {} selected · estimated immediate savings {}",
+            "{} {}{} · {} selected · {}",
             groups.len(),
             if tool.grouped() { "group" } else { "item" },
             if groups.len() == 1 { "" } else { "s" },
             bytes(logical),
-            bytes(savings)
+            if publication.is_some() {
+                "final size unknown".into()
+            } else {
+                format!("estimated immediate savings {}", bytes(savings))
+            }
         ),
     );
     Ok(Plan {
@@ -667,6 +725,8 @@ impl Checked<'_> {
 }
 
 struct Worker {
+    progress: Sender<String>,
+    report: String,
     evidence: Evidence,
     action: Action,
     sampling: Option<Sampling>,
@@ -807,6 +867,14 @@ impl Worker {
         running(&self.stop)?;
         let mut removed = false;
         match self.action {
+            Action::CleanExif | Action::Optimize => {
+                self.report = modify::publish(
+                    &source,
+                    target.context("missing destination")?,
+                    batch.finding.as_ref().context("missing evidence")?,
+                    self,
+                )?;
+            }
             Action::Rename => {
                 let out = target.context("missing correction")?;
                 out.anchor.check()?;
@@ -1101,6 +1169,8 @@ impl Worker {
             let mut expected = &f.stamp;
             if completed.contains(&f.path) {
                 match self.action {
+                    Action::CleanExif | Action::Optimize
+                        if self.evidence.replacement() == Some(false) => {}
                     Action::Transfer { copy: true, .. } => (),
                     Action::Hardlink => expected = &batch.retained[0].stamp,
                     _ => continue, // no longer a regular duplicate at this path
@@ -1144,6 +1214,8 @@ pub fn execute_with_updates(plan: Plan, stop: Stop, progress: Sender<String>) ->
         return result;
     }
     let mut worker = Worker {
+        progress: progress.clone(),
+        report: String::new(),
         sampling: plan.sampling,
         evidence: plan.evidence,
         action: plan.action,
@@ -1194,11 +1266,15 @@ pub fn execute_with_updates(plan: Plan, stop: Stop, progress: Sender<String>) ->
                     Ok(()) => {
                         result.completed.insert(item.source.path.clone());
                         changed = true;
-                        format!("OK {}", item.mapping)
+                        format!("OK {}{}", std::mem::take(&mut worker.report), item.mapping)
                     }
                     Err(e) => {
                         uncertain = true;
-                        format!("FAILED {}: {e:#}", item.mapping)
+                        if worker.stop.load(Ordering::Relaxed) {
+                            format!("Cancelled · FAILED {}: {e:#}", item.mapping)
+                        } else {
+                            format!("FAILED {}: {e:#}", item.mapping)
+                        }
                     }
                 },
             };

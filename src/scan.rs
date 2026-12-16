@@ -2,6 +2,7 @@
 mod filesystem;
 mod inspection;
 mod media;
+mod modify;
 use crate::model::{Evidence, Group, Member, Profile, Results, Stamp, Tool, bytes, clean, show};
 use crate::sampling::Cache;
 use anyhow::{Context, Result, bail, ensure};
@@ -101,7 +102,7 @@ fn cache_dir(profile: &Profile, protected: &[PathBuf]) -> Result<PathBuf> {
         (m.dev(), m.ino()) == *identity,
         "cache directory was replaced"
     );
-    if profile.tool == Tool::SimilarVideos {
+    if matches!(profile.tool, Tool::SimilarVideos | Tool::VideoOptimizer) {
         check_thumbnail_storage(dir, protected)?;
     }
     if profile.tool == Tool::Sampled {
@@ -185,6 +186,7 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
     p.image.validate()?;
     p.video.validate()?;
     p.music.validate()?;
+    p.optimize.validate()?;
     let recursive = p.recursive || p.tool == Tool::EmptyFolders;
     ensure!(
         p.min >= 1 && p.min <= p.max,
@@ -342,8 +344,30 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
     normalize(&mut refs, true);
     result.references = refs;
     let mut sample_cache = None;
-    let video = p.tool == Tool::SimilarVideos;
-    let cache = (p.tool.media() || matches!(p.tool, Tool::Hash | Tool::Sampled))
+    if let Some(replace) = p.evidence().replacement() {
+        if p.tool == Tool::ExifRemoval {
+            review.lines.push(if p.ignored_tags.is_empty() {
+                "All eligible EXIF tags · removing Orientation can affect display".into()
+            } else {
+                clean(&format!(
+                    "Keep EXIF names (case-sensitive): {}",
+                    p.ignored_tags.join(", ")
+                ))
+            });
+        } else {
+            review.lines.push(
+                "Video optimization requires host ffmpeg + ffprobe and a working encoder".into(),
+            );
+        }
+        review.lines.push(if replace {
+            "REPLACE originals after review and validation · keep backups".into()
+        } else {
+            "Write new files alongside originals · never overwrite conflicts".into()
+        });
+    }
+    let video = matches!(p.tool, Tool::SimilarVideos | Tool::VideoOptimizer);
+    let cache = (p.tool.media()
+        || matches!(p.tool, Tool::Hash | Tool::Sampled | Tool::VideoOptimizer))
         && (p.cache || video)
         && match cache_dir(p, &result.references) {
             Ok(dir) => {
@@ -360,7 +384,7 @@ fn prepare(p: &Profile, result: &mut Results) -> Result<Prepared> {
                         .push(format!("Exclude   {} (cache)", show(&dir)));
                 }
                 excluded.push(dir);
-                p.tool != Tool::Sampled && p.cache
+                !matches!(p.tool, Tool::Sampled | Tool::VideoOptimizer) && p.cache
             }
             Err(e) if video => {
                 return Err(e).context("Core needs safe thumbnail storage for video scans");
@@ -641,6 +665,7 @@ pub fn run_reviewed(
     if !profile.tool.grouped() {
         match profile.tool {
             Tool::BadNames | Tool::BadExtensions | Tool::BrokenFiles => job.inspect(&mut result)?,
+            Tool::ExifRemoval | Tool::VideoOptimizer => job.modify(&mut result)?,
             _ => job.filesystem(&mut result)?,
         }
         ensure!(!cancelled(), "Scan cancelled");

@@ -24,3 +24,14 @@ For [Implementation boundaries](spec.md#implementation-boundaries), use `qarmin/
 The installed crate contains the Core sources. The pinned Krokiet dialog and implementation were checked directly: they expose independent copy, preserve-structure and rename-on-conflict options and pass them to the item processor. Kijanka's no-clobber and verification rules take precedence. This baseline does not establish which revision earlier work consulted.
 
 Media comparison: `KIJANKA_MEDIA_SSH=1 bash tests/ssh.sh` exercises both image panes via the Unicode blocks protocol in an isolated OpenSSH PTY at 80×24 and 128×35. `tests/media.sh` exercises paired text previews and text-only video metadata. The preview unit test decodes real video sheets with FFmpeg. These do not establish native Kitty, Sixel or iTerm2 support for simultaneous images.
+
+### Media modification
+
+Checked against the same pinned Krokiet revision:
+[tool settings](https://github.com/qarmin/czkawka/blob/f9be31f586f9473a91b9fe3785b7ba76ddaecf44/krokiet/ui/screens/tool_settings.slint),
+[EXIF cleanup](https://github.com/qarmin/czkawka/blob/f9be31f586f9473a91b9fe3785b7ba76ddaecf44/krokiet/src/file_actions/connect_clean_exif.rs),
+[video actions](https://github.com/qarmin/czkawka/blob/f9be31f586f9473a91b9fe3785b7ba76ddaecf44/krokiet/src/file_actions/connect_optimize_video.rs)
+and [common actions](https://github.com/qarmin/czkawka/blob/f9be31f586f9473a91b9fe3785b7ba76ddaecf44/krokiet/ui/screens/action_buttons.slint).
+The ignored EXIF names, group/code removal, overwrite choice, crop modes, quality, limits, denoising, encoder and template controls are adapted for keyboard review. Kijanka accepts only a validated template subset, supports same-codec transcoding and always uses MP4 for video output. See [the publication decision](adr/0002-media-publication.md) and [operating limits](../README.md#media-modification).
+
+`tests/modify.sh` exercises the installed software H.264 encoder, AAC copy, a generated black border and a JPEG. ExifTool independently reads the tags; ffprobe inspects geometry and streams. This is not a hardware-encoder certification or a test of every codec, static-border heuristic or image format.

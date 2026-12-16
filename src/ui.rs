@@ -259,7 +259,17 @@ fn draw_preview(f: &mut Frame, app: &App, preview: &mut Preview, area: Rect, ful
             return;
         }
     }
-    if let Evidence::Videos(s) = t.data.evidence {
+    if matches!(t.data.evidence, Evidence::Optimize(_)) {
+        preview.draw_kind(
+            f,
+            area,
+            t.member(),
+            kijanka::preview::PreviewKind::Video {
+                tiles: 4,
+                percent: 10,
+            },
+        );
+    } else if let Evidence::Videos(s) = t.data.evidence {
         preview.draw_kind(
             f,
             area,
@@ -612,12 +622,16 @@ pub fn render(f: &mut Frame, app: &mut App, preview: &mut Preview) {
         f,
         head,
         format!(
-            " KIJANKA  /  {}   {} marked · {} hidden · {} · est. {}",
+            " KIJANKA  /  {}   {} marked · {} hidden · {} · {}",
             app.config.current.tool.label(),
             s.marked.len(),
             t.hidden,
             bytes(s.logical),
-            bytes(s.savings)
+            if t.data.evidence.replacement().is_some() {
+                "output size unknown".into()
+            } else {
+                format!("est. {}", bytes(s.savings))
+            }
         ),
         Style::default().bg(ACCENT).fg(Color::Black).bold(),
     );

@@ -41,7 +41,7 @@ impl Drop for Guard {
 
 pub fn capture(
     command: &mut Command,
-    cancel: impl Fn() -> bool,
+    mut cancel: impl FnMut() -> bool,
     timeout: Duration,
     limit: usize,
 ) -> Result<Vec<u8>> {

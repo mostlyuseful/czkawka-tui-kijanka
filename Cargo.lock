@@ -2154,6 +2154,7 @@ dependencies = [
  "crossbeam-channel",
  "czkawka_core",
  "image",
+ "little_exif",
  "ratatui",
  "ratatui-image",
  "rayon",
@@ -2163,6 +2164,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "tempfile",
+ "tiff",
  "toml 1.2.3+spec-1.1.0",
  "urlencoding",
 ]

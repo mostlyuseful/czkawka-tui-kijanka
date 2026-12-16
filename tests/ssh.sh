@@ -146,6 +146,11 @@ expect_text '1 hidden marks included'
 expect_text 'HIDDEN '
 test -f data/a.txt && test -f data/b.txt
 tm resize-window -x 135 -y 35
+# Wait for the remote application, not just tmux, to finish redrawing the
+# wider review before sending its destructive confirmation.
+expect_text "$(printf '─%.0s' {1..130})┘"
+expect_text 'Y execute'
+expect_text 'HIDDEN '
 tm send-keys Y
 expect_text 'Report'
 expect_text 'Batch ended'

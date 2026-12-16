@@ -1,6 +1,6 @@
 # Kijanka
 
-A Linux terminal frontend for [Czkawka Core](https://github.com/qarmin/czkawka). Find duplicates and review filesystem cleanup candidates over an ordinary SSH session. Full-content hashing remains the default. See [the product specification](docs/spec.md).
+A Linux terminal frontend for [Czkawka Core](https://github.com/qarmin/czkawka). Scan for duplicates, inspect files, compare media and review cleanup or conversion over an ordinary SSH session. Full-content hashing remains the default. See [the product specification](docs/spec.md).
 
 ## Build and run
 
@@ -63,6 +63,19 @@ For either correction tool, mark files and choose **o → Apply suggested names*
 
 **Similar files can be unique.** Marks require a survivor. Review includes each member, size and path. **Y** followed by **U** accepts that a selected file can differ from its keeper. This is individual file management, not deduplication: identity and metadata must still match, transferred bytes are verified, and replacing files with links is unavailable. References stay protected. Press **w** for diagnostics. Disable Core media cache to recompute matches; cached results are not action-time proof.
 
+## Media modification
+
+Start with `kijanka --tool exif-removal --scan ~/Pictures` or `kijanka --tool video-optimizer --scan ~/Videos`. Adjust the profile in **c** before scanning. Reference trees are excluded. Use **i** for details, **p** / **P** for a preview, **Space** to mark, then **o** and Enter for the tool's first action. Read all marked paths, including hidden ones, and the proposed changes. Scroll horizontally with **←/→**. **Esc** backs out; only uppercase **Y** executes. Ordinary move/copy, trash and delete are separate actions.
+
+**EXIF removal** lists each proposed tag by name, group and code. To preserve tags, enter their exact case-sensitive names in *Keep EXIF tags*, e.g. `Orientation,Make`. Empty removes every eligible tag. Removing Orientation can change how a photo is displayed. The tool does not promise to erase XMP, IPTC or every other source of private information. The default destination for `photo.jpg` is `photo.czkawka_cleaned_exif.jpg`. Kijanka checks that the requested tags disappeared, retained tag values survived, and the decoded pixels and dimensions match. It only publishes independently decodable, single-image JPEG, PNG, WebP or TIFF files (128 MiB input, 16,384 pixels per side, 256 MiB decoder budget). Other formats can be listed but are skipped for modification.
+
+**Video optimizer** needs host `ffmpeg` and `ffprobe`. Install an encoder for the selected codec or choose one listed by `ffmpeg -encoders`. Use transcode mode with optional source-codec exclusions, or detect black bars or static borders. Check the proposed left/top/right/bottom coordinates: cropping and encoding can permanently discard content. Automatic crop encoding uses FFmpeg's MP4 default. Otherwise choose H.264, H.265, AV1 or VP9, software or a supported device, quality, optional HQDN3D and dimension limits. Hardware requires drivers; failures never silently select another encoder.
+
+- In software transcode mode, **Enter** on *FFmpeg template* generates an editable command, e.g. `ffmpeg -i {PATH} -nostdin -c:v libx264 -crf 23 -preset fast -c:a copy`. Edits update the typed settings. Kijanka supports the generated scale and denoise filters and x264/x265 speed presets. Arbitrary programs, extra paths, shell commands and unrestricted FFmpeg arguments are rejected.
+- Output is a sibling MP4, e.g. `movie.czkawka_optimized.mp4`. Unlike a duplicate check, re-encoding the same codec can still reduce size. *Require smaller* is on by default. Kijanka requires one video stream, copies audio without re-encoding, refuses extra stream types and checks codec, geometry, duration, stream packet counts and a full decode. This checks playability, not visual quality or retention of every container tag. The report shows the measured byte change.
+
+**Leave Replace original off unless you have backups.** Existing and late destination conflicts never overwrite a file. Replacement needs a single-link original (MP4 for video) and exchanges it with the verified output. There is no automatic backup after success. Ordinary permission bits are copied, not ownership, ACLs or extended attributes. Allow space beside the source for a private copy and video output. **x** cancels between safe steps and stops a running encoder; scans and image codecs can take time to stop. Review per-file outcomes with **w**. After a crash or uncertain exchange, inspect both the target and the reported `.kijanka-*` directory before retrying: `input` or `verified.mp4` can hold the displaced original. Preserve recovery files and rescan.
+
 ## A first duplicate scan
 
 1. In setup (`c`), highlight an include, reference or exclude row. Press **Enter** to type a path (Tab completes) or **b** to browse. In the browser, Enter enters a directory and Space chooses it. On an existing root use **r** to change its role or **d** to remove it from the list. Exclusion wins over reference, which wins over inclusion. When references are set, only groups with both a reference and an ordinary candidate appear. Never remove a reference to work around an access error.
@@ -120,6 +133,7 @@ Core's hash and prehash caches live under `$XDG_CACHE_HOME/kijanka` (default `~/
 ```sh
 mise run check           # formatting, Clippy, unit and integration tests
 bash tests/media.sh      # FFmpeg, ffprobe and tmux; disposable generated media
+bash tests/modify.sh     # after build, non-root, same tools plus ExifTool for independent checks
 KIJANKA_MEDIA_SSH=1 bash tests/ssh.sh # OpenSSH graphics and resize
 bash tests/inspection.sh # after build, non-root, with tmux and FFmpeg
 bash tests/duplicate-modes.sh # unverified name/size matches and guarded cleanup
