@@ -71,6 +71,7 @@ pub struct Plan {
     evidence: Evidence,
     sampling: Option<Sampling>,
     risk_accepted: bool,
+    reference_consent_pending: bool,
     strict: bool,
     action: Action,
     algorithm: Algorithm,
@@ -79,6 +80,15 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn requires_reference_consent(&self) -> bool {
+        self.reference_consent_pending
+    }
+
+    /// Only after a separate prompt for this frozen set of link targets.
+    pub fn accept_reference_links(&mut self) {
+        self.reference_consent_pending = false;
+    }
+
     pub fn requires_media_consent(&self) -> bool {
         self.evidence.tool().media() && !self.risk_accepted
     }
@@ -512,6 +522,7 @@ pub fn plan(
             sample.label()
         ));
     }
+    let mut reference_consent_pending = false;
     let mut groups = Vec::new();
     let mut seen = HashSet::new();
     let mut reserved = HashSet::new();
@@ -601,6 +612,22 @@ pub fn plan(
                     .map(|(path, _)| format!("  child {path:?}")),
             );
         }
+        if matches!(action, Action::Hardlink | Action::Symlink) {
+            let keeper = retained.first().context("missing link keeper")?;
+            // Revealing an ordinary hardlink alias must not bypass the prompt.
+            if group
+                .files
+                .iter()
+                .any(|f| f.reference && f.stamp.id == keeper.stamp.id)
+                || roots.iter().any(|r| keeper.path.starts_with(&r.path))
+            {
+                reference_consent_pending = true;
+                lines.push(format!("REFERENCE keeper: {:?}", keeper.path));
+            } else if !roots.is_empty() {
+                // Refuse ambiguous bind-mount aliases of protected directories.
+                writable(parent(&keeper.path), &roots)?;
+            }
+        }
         let mut items = Vec::new();
         for source in selected {
             ensure!(seen.insert(&source.path), "Ambiguous duplicate result path");
@@ -659,7 +686,14 @@ pub fn plan(
             }
         ),
     );
+    if reference_consent_pending {
+        lines.insert(
+            1,
+            "REFERENCE LINKS: writes through these links can change originals.".into(),
+        );
+    }
     Ok(Plan {
+        reference_consent_pending,
         lines: lines.into_iter().map(|line| clean(&line)).collect(),
         all_copies,
         evidence: results.evidence,
@@ -1205,6 +1239,10 @@ pub fn execute(plan: Plan, stop: Stop, progress: Sender<String>) -> Vec<String> 
 pub fn execute_with_updates(plan: Plan, stop: Stop, progress: Sender<String>) -> Execution {
     let mut result = Execution::default();
     let report = &mut result.lines;
+    if plan.requires_reference_consent() {
+        report.push("Cancelled: linking to protected references was not approved".into());
+        return result;
+    }
     if plan.requires_media_consent() {
         report.push("Cancelled: unique-media risk was not accepted".into());
         return result;
@@ -1421,7 +1459,15 @@ mod tests {
         for action in [Action::Symlink, Action::Hardlink] {
             let f = Fixture::new();
             let original = Stamp::read(&f.paths[2]).unwrap();
-            success(f.plan(action.clone(), 2));
+            let blocked = f.plan(action.clone(), 2);
+            assert!(blocked.requires_reference_consent());
+            assert!(run(blocked)[0].contains("not approved"));
+            for member in &f.results.groups[0].files {
+                assert_eq!(Stamp::read(&member.path).unwrap(), member.stamp);
+            }
+            let mut allowed = f.plan(action.clone(), 2);
+            allowed.accept_reference_links();
+            success(allowed);
             for path in &f.paths[..2] {
                 if matches!(action, Action::Hardlink) {
                     assert_eq!(Stamp::read(path).unwrap().id, original.id);
@@ -1443,6 +1489,29 @@ mod tests {
         success(p);
         assert_eq!(fs::read_link(&f.paths[0]).unwrap(), f.paths[1]);
     }
+    #[test]
+    fn reference_alias_requires_independent_consent() {
+        let mut f = Fixture::new();
+        fs::remove_file(&f.paths[1]).unwrap();
+        fs::hard_link(&f.paths[2], &f.paths[1]).unwrap();
+        for m in &mut f.results.groups[0].files {
+            m.stamp = Stamp::read(&m.path).unwrap();
+        }
+        f.results.evidence = Evidence::Sampled(Sampling::default());
+        let mut p = plan(
+            &f.results,
+            &HashSet::from([f.paths[0].clone()]),
+            &HashMap::from([(0, f.paths[1].clone())]),
+            Action::Symlink,
+            false,
+        )
+        .unwrap();
+        assert!(p.requires_sample_consent() && p.requires_reference_consent());
+        p.accept_sample_risk();
+        assert!(run(p)[0].contains("not approved"));
+        assert!(!f.paths[0].is_symlink());
+    }
+
     #[test]
     fn aliases_count_once_and_unlink_only_selected() {
         let mut f = Fixture::new();
@@ -1476,7 +1545,8 @@ mod tests {
             assert!(run(p)[0].contains("identity"));
             assert!(f.paths[0].exists());
             let f = Fixture::new();
-            let p = f.plan(Action::Hardlink, 1);
+            let mut p = f.plan(Action::Hardlink, 1);
+            p.accept_reference_links();
             fs::remove_file(&f.paths[idx]).unwrap();
             symlink(&f.paths[1], &f.paths[idx]).unwrap();
             assert!(run(p)[0].starts_with("FAILED"));
@@ -1633,8 +1703,10 @@ mod tests {
                 let original = Stamp::read(&f.paths[0]).unwrap().id;
                 let keeper = Stamp::read(&f.paths[2]).unwrap().id;
                 LINK_FAILURE.set(Some(at));
+                let mut approved = f.plan(action.clone(), 1);
+                approved.accept_reference_links();
                 let outcome = execute_with_updates(
-                    f.plan(action.clone(), 1),
+                    approved,
                     Arc::default(),
                     crossbeam_channel::unbounded().0,
                 );
@@ -1670,7 +1742,8 @@ mod tests {
     fn denied_staging_preserves_original() {
         let f = Fixture::new();
         let dir = parent(&f.paths[0]);
-        let plan = f.plan(Action::Symlink, 1);
+        let mut plan = f.plan(Action::Symlink, 1);
+        plan.accept_reference_links();
         fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
         let denied = rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_err();
         if denied {

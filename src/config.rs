@@ -321,6 +321,7 @@ fn parse_settings(raw: &str) -> Result<Settings> {
     Ok(root.try_into()?)
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub settings: Settings,
     pub current: Profile,

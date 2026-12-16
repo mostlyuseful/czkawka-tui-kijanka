@@ -93,6 +93,7 @@ enum Confirm {
     All,
     SampleRisk,
     MediaRisk,
+    ReferenceLinks,
     Override,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,18 +284,25 @@ enum Outcome {
     Preflight(scan::Preflight, bool),
     Scanned(Table),
     Planned(Plan),
+    Saved(Box<Config>, &'static str),
     Executed(Table, Vec<String>),
     Browse(Browser),
     Completed(String, Vec<PathBuf>),
 }
 type Stop = Arc<AtomicBool>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobKind {
+    Read,
+    Mutation,
+    Save,
+}
 struct Job {
     stop: Stop,
     status: Receiver<String>,
     result: Receiver<Result<Outcome>>,
     started: Instant,
     progress: String,
-    mutating: bool,
+    kind: JobKind,
 }
 struct Pending<T> {
     rx: Receiver<Result<T>>,
@@ -511,6 +519,7 @@ impl App {
             Some(Confirm::All) => 'A',
             Some(Confirm::SampleRisk) => 'R',
             Some(Confirm::MediaRisk) => 'U',
+            Some(Confirm::ReferenceLinks) => 'L',
             _ => 'Y',
         }
     }
@@ -521,6 +530,9 @@ impl App {
             }
             Confirm::MediaRisk => {
                 "Similar media can be unique. This is NOT a duplicate check.".into()
+            }
+            Confirm::ReferenceLinks => {
+                "Writes through links can change protected references. Allow links?".into()
             }
             Confirm::Scan => "Discard marked files and start a new scan?".into(),
             Confirm::Quit => "Cancel active work and quit when safe?".into(),
@@ -546,45 +558,63 @@ impl App {
             }
             Confirm::Scan => self.begin_scan(),
             Confirm::All => self.execute(),
+            Confirm::ReferenceLinks => {
+                let plan = self.plan.as_mut().unwrap();
+                // For sampled links this prompt is only reachable via R.
+                // Commit both acknowledgments together so Esc resets the chain.
+                plan.accept_sample_risk();
+                plan.accept_reference_links();
+                self.confirm_link_or_execute();
+            }
             Confirm::MediaRisk => {
                 self.plan.as_mut().unwrap().accept_media_risk();
-                self.confirm_last_copy();
+                self.confirm_link_or_execute();
             }
             Confirm::SampleRisk => {
-                self.plan.as_mut().unwrap().accept_sample_risk();
-                self.confirm_last_copy();
+                if !self.plan.as_ref().unwrap().requires_reference_consent() {
+                    self.plan.as_mut().unwrap().accept_sample_risk();
+                }
+                self.confirm_link_or_execute();
             }
             Confirm::Override => {
                 self.protect = false;
                 self.refresh_suggestion();
             }
             Confirm::Delete(n) => {
-                self.config.settings.profiles.remove(&n);
-                self.workspace();
-                self.save_config("Profile deleted")?;
+                let mut next = self.config.clone();
+                next.settings.profiles.remove(&n);
+                self.save_config(next, "Profile deleted")?;
             }
             Confirm::Overwrite(n) => self.save_profile(n)?,
         }
         Ok(())
     }
-    fn save_config(&mut self, note: &str) -> Result<()> {
-        self.config.persist()?;
-        self.note = note.into();
+    pub fn saving(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| job.kind == JobKind::Save)
+    }
+    // The exclusive job slot also locks profile edits. Publish the entire
+    // snapshot (including the external-change baseline) only after success.
+    fn save_config(&mut self, mut next: Config, note: &'static str) -> Result<()> {
+        ensure!(self.job.is_none(), "Wait for the current job");
+        self.workspace();
+        self.start("Saving profile…", JobKind::Save, move |_, _| {
+            next.persist().context("Could not save profiles")?;
+            Ok(Outcome::Saved(Box::new(next), note))
+        });
         Ok(())
     }
     fn save_profile(&mut self, n: String) -> Result<()> {
-        self.config
-            .settings
-            .profiles
-            .insert(n, self.config.snapshot());
-        self.config.transient = false;
-        self.workspace();
-        self.save_config("Profile saved")
+        let mut next = self.config.clone();
+        next.settings.profiles.insert(n, next.snapshot());
+        next.transient = false;
+        self.save_config(next, "Profile saved")
     }
     fn start(
         &mut self,
         status: &str,
-        mutating: bool,
+        kind: JobKind,
         work: impl FnOnce(Stop, Sender<String>) -> Result<Outcome> + Send + 'static,
     ) {
         assert!(self.job.is_none());
@@ -601,13 +631,13 @@ impl App {
             result: rx,
             started: Instant::now(),
             progress: status.into(),
-            mutating,
+            kind,
         });
         self.second = 0;
     }
     fn prepare_scan(&mut self, auto: bool) {
         let p = self.config.current.clone();
-        self.start("Checking scan roots", false, move |_, _| {
+        self.start("Checking scan roots", JobKind::Read, move |_, _| {
             Ok(Outcome::Preflight(scan::preflight(&p)?, auto))
         });
     }
@@ -626,7 +656,7 @@ impl App {
         self.report = review.lines.clone();
         let p = self.config.current.clone();
         self.scanned_profile = Some(p.clone());
-        self.start("Starting scan", false, move |stop, tx| {
+        self.start("Starting scan", JobKind::Read, move |stop, tx| {
             let start = Instant::now();
             let data = scan::run_reviewed(&p, stop.clone(), tx.clone(), Some(&review))?;
             let build = Instant::now();
@@ -659,15 +689,17 @@ impl App {
         let s = self.table.selection.clone();
         let data = self.table.data.clone();
         self.workspace();
-        self.start("Checking action plan", false, move |_, _| {
+        self.start("Checking action plan", JobKind::Read, move |_, _| {
             Ok(Outcome::Planned(actions::plan(
                 &data, &s.marked, &s.keepers, action, strict,
             )?))
         });
         Ok(())
     }
-    fn confirm_last_copy(&mut self) {
-        if self.plan.as_ref().unwrap().all_copies {
+    fn confirm_link_or_execute(&mut self) {
+        if self.plan.as_ref().unwrap().requires_reference_consent() {
+            self.ask(Confirm::ReferenceLinks);
+        } else if self.plan.as_ref().unwrap().all_copies {
             self.ask(Confirm::All);
         } else {
             self.execute();
@@ -679,7 +711,7 @@ impl App {
         self.reindex_at = None;
         self.workspace();
         let mut table = std::mem::take(&mut self.table);
-        self.start("Validating files", true, move |stop, tx| {
+        self.start("Validating files", JobKind::Mutation, move |stop, tx| {
             let result = actions::execute_with_updates(plan, stop, tx.clone());
             let _ = tx.try_send("Updating remaining groups".into());
             let lines = table.reconcile(result);
@@ -688,6 +720,10 @@ impl App {
     }
     fn finish(&mut self, outcome: Outcome) {
         match outcome {
+            Outcome::Saved(config, note) => {
+                self.config = *config;
+                self.note = note.into();
+            }
             Outcome::Preflight(review, auto) => {
                 if self.confirm.is_none() {
                     self.preflight = Some(review);
@@ -810,6 +846,9 @@ impl App {
         }
     }
     pub fn progress(&self) -> Option<String> {
+        if self.saving() && self.quitting {
+            return Some("Waiting for profile save before quitting…".into());
+        }
         self.job.as_ref().map(|j| {
             format!(
                 "{}s  {}{}",
@@ -830,7 +869,7 @@ impl App {
         if let Some(job) = self.job.take() {
             job.stop.store(true, Ordering::Relaxed);
             // Avoid abandoning a publishing operation mid-step on terminal loss.
-            if job.mutating {
+            if job.kind != JobKind::Read {
                 let _ = job.result.recv();
             }
         }
@@ -860,12 +899,19 @@ impl App {
                 // A Y intended for a quit prompt must never reach a newly
                 // completed cleanup plan, even when both arrive together.
                 let quit_prompt = matches!(self.confirm, Some(Confirm::Quit));
-                if j.stop.load(Ordering::Relaxed) && !j.mutating {
+                if j.stop.load(Ordering::Relaxed) && j.kind == JobKind::Read {
                     self.note = "Cancelled".into();
                 } else {
                     match result {
                         Ok(o) => self.finish(o),
                         Err(e) => {
+                            if j.kind == JobKind::Save {
+                                // Keep the previous state and make a failed pending
+                                // save visible even if quit was requested.
+                                self.quitting = false;
+                                self.workspace();
+                                self.open(Page::Report);
+                            }
                             self.note = clean(&format!("Failed: {e:#}"));
                             self.report = vec![self.note.clone()];
                         }

@@ -137,7 +137,7 @@ See the [terminal compatibility matrix and upstream baseline](docs/compatibility
 
 **p** toggles the preview pane and **P** expands it. Kijanka scales images on the host before sending inline data. Automatic detection is bounded; use `--protocol kitty`, `sixel`, `iterm2`, `blocks` or `text` to bypass probing. Use `text` on very slow links. Multiplexers can block graphics passthrough; Kijanka does not modify their settings. The thumbnail worker handles JPEG, PNG, GIF, WebP, BMP and TIFF, subject to resource limits (32 MiB input, 24 megapixels and decoder limits). Unsupported files still show metadata.
 
-**r** opens profiles. Use **n** to save as, Enter to load, **s** to overwrite, **r** to rename and **d** to delete. Quitting does not overwrite a named profile. Custom selection expressions are saved only with *Remember expressions* enabled. Persisted roots require UTF-8. See [CLI overrides and saved settings](#cli-overrides-and-saved-settings).
+**r** opens profiles. Use **n** to save as, Enter to load, **s** to overwrite, **r** to rename and **d** to delete. Quitting does not overwrite a named profile. Custom selection expressions are saved only with *Remember expressions* enabled. Persisted roots require UTF-8. Profile changes are written in the background, one at a time. While saving, navigation and help remain available, but new jobs and edits wait. **q** waits for the save to finish. A failed save shows a report and leaves the previous profiles in memory. See [CLI overrides and saved settings](#cli-overrides-and-saved-settings).
 
 To fix invalid TOML, edit `$XDG_CONFIG_HOME/kijanka/config.toml` (default `~/.config/kijanka/config.toml`) and restart. Without `--scan` or a requested profile, invalid settings open read-only recovery with defaults.
 
@@ -152,6 +152,7 @@ Kijanka stores caches under `$XDG_CACHE_HOME/kijanka` (default `~/.cache/kijanka
 - In full-hash mode Kijanka validates the originals and selected files. Core's cached timestamps have whole-second resolution, so cleanup freshly verifies each involved inode at least once per group. Within the batch, unchanged checked stamps can be reused. `--strict` repeats hashing for every item, including retained files. CRC32 and XXH3 matches also need BLAKE3 agreement. This costs additional I/O; cache hits alone never authorize removal.
 - Trash uses Freedesktop `Trash/files` and `Trash/info` or volume-local `.Trash/<uid>` / `.Trash-<uid>` with a same-mount, no-overwrite rename. It **does not** fall back to permanent deletion. Restore via a compatible trash tool. Trash and same-mount moves don't immediately free disk space. Savings estimates account for known link counts, not shared extents, compression or snapshots.
 - **Move / copy** starts in move mode. Check *Copy instead of move* if the source must stay. Preserving folders maps `/a/b/f` to `DEST/a/b/f`; flattening produces `DEST/f`. Conflicts are skipped unless *Rename on conflict* is enabled, which adds a number rather than overwriting. Cross-mount moves verify a staged copy before removing the source. Copies retain ordinary permission bits, not a backup of ownership, ACLs or extended attributes.
+- **Linking to a reference is blocked by default.** Review the marked paths and reference keepers. Press **Y**, then **L** to allow links for this plan only. In sampled mode the sequence is **Y → R → L**. Any other key at the link warning cancels confirmation. This also applies to known hardlink aliases of a reference keeper.
 - **Links are not independent copies.** Kijanka will not remove a reference path, but hardlinking to a reference keeper increases its link count. Later writes through either name change the same file. Symlinks point to absolute paths; writes through them can also change the keeper, and moving it can break the link. Use a copy if you need independent files.
 - Operations are not a transaction across the entire batch. Avoid concurrent writers; metadata checks cannot close every race with another process.
 - After interruption, check both source and destination before retrying. Do not blindly remove `.kijanka-link-*` files: a staged exchange can leave the original there. Inspect `.kijanka-copy-*` and any reported trash paths as well. Preserve uncertain copies, then rescan. `SIGKILL` or a lost terminal cannot guarantee cleanup.
@@ -165,6 +166,8 @@ mise run check                # formatting, Clippy and Rust tests; needs ffmpeg 
 mise run build
 bash tests/filesystem.sh      # all five filesystem tools at 80×24
 bash tests/duplicate-modes.sh # unverified name/size matches and guarded cleanup
+bash tests/reference-links.sh # full and sampled reference-link confirmations
+bash tests/profile-writes.sh  # responsiveness, save failure and exit during a write
 bash tests/inspection.sh      # FFmpeg
 bash tests/media.sh           # ffmpeg and ffprobe
 bash tests/modify.sh          # ffmpeg, ffprobe and ExifTool

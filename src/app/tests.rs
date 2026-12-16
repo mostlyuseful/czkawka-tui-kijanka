@@ -293,6 +293,7 @@ fn sampled_profile_and_risk_prompt() {
     press(&mut a, "2\n");
     assert_eq!(a.config.current.sample.blocks, 2);
     press(&mut a, "\x1brnvideo\n");
+    wait(&mut a);
     let args = Cli::parse_from(["kijanka", "--profile", "video"]);
     let config = Config::open(&args, d.path().join("config.toml")).unwrap();
     assert_eq!(config.current.tool, Tool::Sampled);
@@ -444,6 +445,47 @@ fn palette_opens_previews_and_review_without_confirming() {
 }
 
 #[test]
+fn profile_commit_is_serialized_and_quit_drains_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = setup(dir.path());
+    press(&mut a, "\x1brnfirst\n");
+    assert!(a.saving() && a.config.settings.profiles.is_empty());
+    assert!(screen(&mut a, 80, 24).contains("Saving profile"));
+    press(&mut a, "r");
+    assert!(a.page().is_none());
+    press(&mut a, "?");
+    assert_eq!(a.page(), Some(Page::Help));
+    press(&mut a, "\x1bq");
+    assert!(a.quitting && !a.done);
+    wait(&mut a);
+    assert!(
+        a.done
+            && setup(dir.path())
+                .config
+                .settings
+                .profiles
+                .contains_key("first")
+    );
+}
+
+#[test]
+fn failed_profile_write_does_not_publish_or_retry_on_quit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = setup(dir.path());
+    press(&mut a, "\x1brnfirst\n");
+    wait(&mut a);
+    let path = dir.path().join("config.toml");
+    fs::write(&path, "# external change").unwrap();
+    press(&mut a, "rjdYq");
+    wait(&mut a);
+    assert!(!a.done && !a.quitting);
+    assert_eq!(a.page(), Some(Page::Report));
+    assert!(a.report[0].contains("changed externally"));
+    assert!(a.config.settings.profiles.contains_key("first"));
+    assert_eq!(fs::read_to_string(path).unwrap(), "# external change");
+}
+
+#[test]
 fn workspace_and_profiles() {
     let d = tempfile::tempdir().unwrap();
     let path = d.path();
@@ -465,12 +507,15 @@ fn workspace_and_profiles() {
     press(&mut a, "rrr");
     assert_eq!(a.config.current.include.len(), 1);
     press(&mut a, "\x1brnfirst\n");
+    wait(&mut a);
     assert!(a.config.settings.profiles.contains_key("first"));
     press(&mut a, "rjrx\n");
+    wait(&mut a);
     assert!(a.config.settings.profiles.contains_key("firstx"));
     press(&mut a, "rjd\n");
     assert!(a.config.settings.profiles.contains_key("firstx"));
     press(&mut a, "dY");
+    wait(&mut a);
     assert!(a.config.settings.profiles.is_empty());
     let mut b = setup(path);
     assert_eq!(b.config.current.include, [path.to_path_buf()]);

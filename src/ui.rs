@@ -466,13 +466,17 @@ fn panel(f: &mut Frame, app: &mut App, area: Rect) -> String {
                 "Y continue to unique-file warning · Esc cancel · arrows scroll"
             } else if app.plan.as_ref().unwrap().requires_sample_consent() {
                 "Y continue to risk warning · Esc cancel · arrows scroll"
+            } else if app.plan.as_ref().unwrap().requires_reference_consent() {
+                "Y continue to reference warning · Esc cancel · arrows scroll"
             } else {
                 "Y execute · Esc cancel · ↑↓ scroll · ←→ horizontal"
             },
         ),
         Page::Confirm => (
             "Confirm",
-            if app.confirmation_key() == 'U' {
+            if app.confirmation_key() == 'L' {
+                "L allow reference links for this plan only · any other key cancels"
+            } else if app.confirmation_key() == 'U' {
                 "U accept unique-file risk · any other key cancels"
             } else if app.confirmation_key() == 'R' {
                 "R accept sampled-only verification · any other key cancels"
@@ -662,7 +666,11 @@ pub fn render(f: &mut Frame, app: &mut App, preview: &mut Preview) {
         )
     };
     if let Some(p) = app.progress() {
-        line(f, status, format!("^C stop · {p}"), WARM);
+        if app.saving() {
+            line(f, status, p, WARM);
+        } else {
+            line(f, status, format!("^C stop · {p}"), WARM);
+        }
     } else if app.waiting() {
         line(f, status, "Updating view…", WARM);
     } else if !app.note.is_empty() {

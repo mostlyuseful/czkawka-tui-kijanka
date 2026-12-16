@@ -65,7 +65,7 @@ fn offset(pos: usize, key: Key, limit: usize, step: usize) -> usize {
 }
 impl App {
     fn browse(&mut self, field: Field, path: PathBuf) {
-        self.start("Reading directory", false, move |_, _| {
+        self.start("Reading directory", JobKind::Read, move |_, _| {
             let path = path
                 .canonicalize()
                 .with_context(|| format!("Cannot open {}", show(&path)))?;
@@ -118,7 +118,9 @@ impl App {
         match key {
             Key::Tab if field.path() => {
                 let value = e.value.clone();
-                self.start("Completing path", false, move |_, _| complete(value));
+                self.start("Completing path", JobKind::Read, move |_, _| {
+                    complete(value)
+                });
             }
             Key::Esc => {
                 if field == Field::Filter {
@@ -195,11 +197,11 @@ impl App {
                     !self.config.settings.profiles.contains_key(value),
                     "Name already taken"
                 );
-                let profiles = &mut self.config.settings.profiles;
+                let mut next = self.config.clone();
+                let profiles = &mut next.settings.profiles;
                 let p = profiles.remove(&old).unwrap();
                 profiles.insert(value.into(), p);
-                self.workspace();
-                self.save_config("Profile renamed")?;
+                self.save_config(next, "Profile renamed")?;
             }
             Field::Filter => (),
             Field::Option(i) => {
@@ -927,7 +929,7 @@ impl App {
                 } else if self.plan.as_ref().unwrap().requires_sample_consent() {
                     self.ask(Confirm::SampleRisk);
                 } else {
-                    self.confirm_last_copy();
+                    self.confirm_link_or_execute();
                 }
             }
             Page::Palette | Page::Help if enter => {
@@ -988,13 +990,16 @@ impl App {
         ensure!(self.command_available(cmd), "Unavailable for this tool");
         match cmd {
             "quit" => {
-                if self.job.is_some() {
+                if self.saving() {
+                    self.quitting = true;
+                } else if self.job.is_some() {
                     self.ask(Confirm::Quit);
                 } else {
                     self.done = true;
                 }
             }
             "cancel" => {
+                ensure!(!self.saving(), "Wait for the profile write");
                 if let Some(j) = &self.job {
                     j.stop.store(true, Ordering::Relaxed);
                 }
@@ -1109,7 +1114,9 @@ impl App {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             if k == Key::Char('c') {
-                if self.job.is_some() {
+                if self.saving() {
+                    self.command("quit")?;
+                } else if self.job.is_some() {
                     self.command("cancel")?;
                 } else if self.page().is_none() && self.editor.is_none() {
                     self.command("quit")?;

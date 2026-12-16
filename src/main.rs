@@ -93,6 +93,9 @@ fn run() -> Result<()> {
             break;
         }
         redraw |= app.tick();
+        if app.done {
+            break;
+        }
         redraw |= preview.changed();
         if redraw {
             term.draw(|frame| ui::render(frame, &mut app, &mut preview))?;
@@ -127,7 +130,14 @@ fn run() -> Result<()> {
     drop(screen);
     drop(restore);
     if app.config.warning.is_none() && !interrupted.load(Ordering::Relaxed) {
-        app.config.persist()?;
+        // Interactive saves have drained. Keep the final working-setup
+        // write off the event loop too, and propagate any failure to stderr.
+        let mut config = app.config.clone();
+        std::thread::Builder::new()
+            .name("save-on-exit".into())
+            .spawn(move || config.persist())?
+            .join()
+            .map_err(|_| anyhow::anyhow!("Settings worker failed"))??;
     }
     Ok(())
 }
