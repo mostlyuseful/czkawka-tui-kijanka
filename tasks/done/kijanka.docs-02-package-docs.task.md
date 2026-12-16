@@ -38,6 +38,6 @@ Operators can follow installed links offline and maintainers can reproduce the d
 Application behavior, new distribution channels, changing license terms or publishing releases. No deployment, tag creation or push.
 
 ## Notes
-- Verified: Preserved prior outputs in .tmp/pre-docs.DMpKdhUe. First Docker run timed out during redundant Arch recompilation; switched Docker to makepkg --repackage after native build. mise run package and tests/packages.sh passed (.tmp/docs-package.Kpr5sE). Separate isolated Arch build with normal makepkg, check(), install, version/help and removal passed (.tmp/standalone.8lbSXw). Final navigation recheck under 12.
+- Verified: Preserved prior outputs. First Docker run timed out during redundant Arch recompilation; switched Docker to makepkg --repackage after native build. mise run package and tests/packages.sh passed. Separate isolated Arch build with normal makepkg, check(), install, version/help and removal passed. Final navigation recheck under 12.
 - Use existing package scripts and disposable containers; do not install on the host or prune shared Docker state.
 - Verify against the current checkout, not historical claims alone. Record checks, failures and unverified claims here. Task creation authorizes no implementation.

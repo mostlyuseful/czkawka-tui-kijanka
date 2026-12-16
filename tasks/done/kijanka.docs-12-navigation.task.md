@@ -37,6 +37,6 @@ Users and contributors can find their next action or lookup page from a compact 
 Application and packaging changes, a documentation generator, rewriting the canonical specification or changing accepted design decisions. No deployment, tag creation or push.
 
 ## Notes
-- Verified: Checked pre-migration README by topic and inline examples; preserved timing details in tools.md, linked all 19 new pages and 4 existing documents directly. 118 local links/images/anchors passed in each of checkout, Arch, Debian and source layouts after mise run package -- v0.1.0 (.tmp/docs-final.Z9lgSd). tests/packages.sh passed. No remote publication.
+- Verified: Checked pre-migration README by topic and inline examples; preserved timing details in tools.md, linked all 19 new pages and 4 existing documents directly. 118 local links/images/anchors passed in each of checkout, Arch, Debian and source layouts after mise run package -- v0.1.0. tests/packages.sh passed. No remote publication.
 - Follow the Diátaxis workflow: audit the affected surface, propose the small page increment and obtain explicit approval before editing. Keep each page focused on one reader need. Use existing Markdown conventions.
 - Verify against the current checkout, not historical claims alone. Record checks, failures and unverified claims here. Task creation authorizes no implementation.

@@ -10,7 +10,7 @@ These Linux observations used a real OpenSSH PTY over local pipes, not a remote 
 | Konsole → SSH | `iterm2` | Gradient displayed using the iTerm2 protocol. | `iterm-small.png` |
 | kitty → SSH → tmux (empty config) | `auto` | Gradient displayed as Unicode half-blocks, not native graphics passthrough. | `tmux-small.png` |
 
-The first kitty capture showed only metadata. In repeat tests under Xvfb, both auto-detected and forced Kitty were blank at 2.4 seconds after terminal launch and visible by 5.4 seconds without further input. Allow time for the first image; use `--protocol blocks` for a lower-bandwidth fallback. Local evidence (not distributed): `.tmp/preview-check.HZtYJkvJ/` and `.tmp/preview-check.ksiDCN49/` for the kitty retests; `.tmp/ssh.hQ6MMGUi/` for the earlier xterm, Konsole and tmux checks.
+The first kitty capture showed only metadata. In repeat tests under Xvfb, both auto-detected and forced Kitty were blank at 2.4 seconds after terminal launch and visible by 5.4 seconds without further input. Allow time for the first image; use `--protocol blocks` for a lower-bandwidth fallback.
 
 Use `--protocol text` to skip terminal graphics probing and display metadata. This does not disable file reads: the preview worker can read an entire image or run `ffprobe` for video metadata. The [SSH smoke test](../tests/ssh.sh) runs the SSH client inside tmux and checks the text workflow by default. The captures do not verify a text-only terminal, native iTerm2 on macOS, automatic Sixel or iTerm2 selection, forced graphics through tmux, `screen`, or other unlisted combinations.
 
