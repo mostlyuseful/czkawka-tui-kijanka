@@ -12,7 +12,7 @@ These Linux observations used a real OpenSSH PTY over local pipes, not a remote 
 
 The first kitty capture showed only metadata. In repeat tests under Xvfb, both auto-detected and forced Kitty were blank at 2.4 seconds after terminal launch and visible by 5.4 seconds without further input. Allow time for the first image; use `--protocol blocks` for a lower-bandwidth fallback. Local evidence (not distributed): `.tmp/preview-check.HZtYJkvJ/` and `.tmp/preview-check.ksiDCN49/` for the kitty retests; `.tmp/ssh.hQ6MMGUi/` for the earlier xterm, Konsole and tmux checks.
 
-For metadata without graphics or probing, use `--protocol text`. The separate [SSH smoke test](../tests/ssh.sh) runs the SSH client inside tmux and checks the text workflow, not image display. The captures do not verify a text-only terminal, native iTerm2 on macOS, automatic Sixel or iTerm2 selection, forced graphics through tmux, `screen`, or other unlisted combinations.
+Use `--protocol text` to skip terminal graphics probing and display metadata. This does not disable file reads: the preview worker can read an entire image or run `ffprobe` for video metadata. The [SSH smoke test](../tests/ssh.sh) runs the SSH client inside tmux and checks the text workflow by default. The captures do not verify a text-only terminal, native iTerm2 on macOS, automatic Sixel or iTerm2 selection, forced graphics through tmux, `screen`, or other unlisted combinations.
 
 ## Upstream behavior baseline
 
@@ -23,7 +23,9 @@ For [Implementation boundaries](spec.md#implementation-boundaries), use `qarmin/
 
 The installed crate contains the Core sources. The pinned Krokiet dialog and implementation were checked directly: they expose independent copy, preserve-structure and rename-on-conflict options and pass them to the item processor. Kijanka's no-clobber and verification rules take precedence. This baseline does not establish which revision earlier work consulted.
 
-Media comparison: `KIJANKA_MEDIA_SSH=1 bash tests/ssh.sh` exercises both image panes via the Unicode blocks protocol in an isolated OpenSSH PTY at 80×24 and 128×35. `tests/media.sh` exercises paired text previews and text-only video metadata. The preview unit test decodes real video sheets with FFmpeg. These do not establish native Kitty, Sixel or iTerm2 support for simultaneous images.
+### Media comparison
+
+`KIJANKA_MEDIA_SSH=1 bash tests/ssh.sh` opens side-by-side image preview in an isolated OpenSSH PTY. It checks for a Unicode half-block at 80×24 and again at 128×35, then counts two preview headings after the resize. It does not check for pixels in each pane separately. `tests/media.sh` checks both image dimensions in text mode and text-only video metadata. The preview unit test decodes real video sheets with FFmpeg. These tests do not establish simultaneous native Kitty, Sixel or iTerm2 rendering.
 
 ### Media modification
 
