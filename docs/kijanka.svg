@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="816" height="212" viewBox="0 0 816 212">
+  <title>Kijanka — Czkawka TUI</title>
+  <rect width="816" height="212" rx="12" fill="#101d2b"/>
+  <g xml:space="preserve" font-family="DejaVu Sans Mono, monospace" font-size="20" fill="#8ee6a5">
+    <text x="28" y="36">           _     _    <tspan fill="#64d9ef">o</tspan>      <tspan fill="#64d9ef">_  __  _  _             _</tspan></text>
+    <text x="28" y="59"> .---.    (<tspan fill="#ffd580">o</tspan>)---(<tspan fill="#ffd580">o</tspan>) <tspan fill="#64d9ef">O      / //_/ (_)(_)___ _____  / /______ _</tspan></text>
+    <text x="28" y="82">  \   `-./   . .   \      <tspan fill="#64d9ef">/ ,&lt;   / // / __ `/ __ \/ //_/ __ `/</tspan></text>
+    <text x="28" y="105">   \ `-.|  \_____/  |    <tspan fill="#64d9ef">/ /| | / // / /_/ / / / / ,&lt; / /_/ /</tspan></text>
+    <text x="28" y="128">    `---'`-._____.-'    <tspan fill="#64d9ef">/_/ |_|/_// /\__,_/_/ /_/_/|_|\__,_/</tspan></text>
+    <text x="28" y="151">          /       \             <tspan fill="#64d9ef">_/ /</tspan></text>
+    <text x="28" y="174">        _/|\     /|\_          <tspan fill="#64d9ef">/__/</tspan>      <tspan fill="#ffd580">Czkawka TUI</tspan></text>
+  </g>
+</svg>
